@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use forge_artifact::{
-    build_daemon_router, build_peer_router, ArtifactClient, DaemonConfig, DaemonState,
-    FetchOptions, UploadPriority, DEFAULT_LOCAL_CACHE_MAX_BYTES, DEFAULT_LOCAL_CACHE_TTL_SECS,
+    build_daemon_router, build_peer_router, ArtifactClient, CompressionMode, DaemonConfig,
+    DaemonState, FetchOptions, UploadPriority, DEFAULT_LOCAL_CACHE_MAX_BYTES,
+    DEFAULT_LOCAL_CACHE_TTL_SECS, DEFAULT_ZSTD_LEVEL,
 };
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -103,6 +104,26 @@ enum Command {
         /// Upload queue priority tier (`high`, `normal`, `low`).
         #[arg(long, value_enum, default_value_t = UploadPriority::Normal)]
         priority: UploadPriority,
+        /// Streaming compression for tar bundle handoffs (`none`, `auto`, or `zstd`).
+        /// Defaults to `none` for rolling-upgrade compatibility with older v0.3/v0.4.0
+        /// `fetch --extract` clients; set `--compress auto` (or `FORGE_ARTIFACT_COMPRESS=auto`)
+        /// once downstream readers support transparent zstd magic-byte detection.
+        /// Ignored when `--raw-file` uploads a single file as-is.
+        #[arg(
+            long,
+            value_enum,
+            env = "FORGE_ARTIFACT_COMPRESS",
+            default_value_t = CompressionMode::None
+        )]
+        compress: CompressionMode,
+        /// Zstandard compression level (`1..=19`, default `3`) when `--compress` selects zstd.
+        #[arg(
+            long,
+            env = "FORGE_ARTIFACT_COMPRESS_LEVEL",
+            default_value_t = DEFAULT_ZSTD_LEVEL,
+            value_parser = clap::value_parser!(i32).range(1..=19)
+        )]
+        compress_level: i32,
     },
     /// Fetch an artifact (local/LAN cache, direct R2 redirect, or live cut-through stalled HTTP stream).
     Fetch {
@@ -222,6 +243,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ttl_secs,
             fallback_direct,
             priority,
+            compress,
+            compress_level,
         } => {
             let effective_daemon_url = resolve_daemon_url(daemon_url);
             let client = ArtifactClient::new(cache_url, token)?;
@@ -239,7 +262,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .await?
             } else {
                 client
-                    .handoff_paths_streaming(
+                    .handoff_paths_streaming_with_compression(
                         effective_daemon_url.as_deref(),
                         &key,
                         base_dir.as_deref(),
@@ -247,6 +270,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ttl_secs,
                         fallback_direct,
                         priority,
+                        compress,
+                        compress_level,
                     )
                     .await?
             };
@@ -289,4 +314,107 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handoff_cli_compress_flags_parse_and_validate_bounds() {
+        let default_cli = Cli::try_parse_from([
+            "forge-artifact",
+            "handoff",
+            "--key",
+            "soldr/1/1/app.tar",
+            "--path",
+            "dist",
+        ])
+        .unwrap();
+        match default_cli.cmd {
+            Command::Handoff {
+                compress,
+                compress_level,
+                ..
+            } => {
+                assert_eq!(compress, CompressionMode::None);
+                assert_eq!(compress_level, DEFAULT_ZSTD_LEVEL);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let auto_cli = Cli::try_parse_from([
+            "forge-artifact",
+            "handoff",
+            "--key",
+            "soldr/1/1/app.tar",
+            "--path",
+            "dist",
+            "--compress",
+            "auto",
+            "--compress-level",
+            "1",
+        ])
+        .unwrap();
+        match auto_cli.cmd {
+            Command::Handoff {
+                compress,
+                compress_level,
+                ..
+            } => {
+                assert_eq!(compress, CompressionMode::Auto);
+                assert_eq!(compress_level, 1);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let zstd_cli = Cli::try_parse_from([
+            "forge-artifact",
+            "handoff",
+            "--key",
+            "soldr/1/1/app.tar",
+            "--path",
+            "dist",
+            "--compress",
+            "zstd",
+            "--compress-level",
+            "19",
+        ])
+        .unwrap();
+        match zstd_cli.cmd {
+            Command::Handoff {
+                compress,
+                compress_level,
+                ..
+            } => {
+                assert_eq!(compress, CompressionMode::Zstd);
+                assert_eq!(compress_level, 19);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Level 0 and 20 must be rejected.
+        assert!(Cli::try_parse_from([
+            "forge-artifact",
+            "handoff",
+            "--key",
+            "k",
+            "--path",
+            "p",
+            "--compress-level",
+            "0",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "forge-artifact",
+            "handoff",
+            "--key",
+            "k",
+            "--path",
+            "p",
+            "--compress-level",
+            "20",
+        ])
+        .is_err());
+    }
 }

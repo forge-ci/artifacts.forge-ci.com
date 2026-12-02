@@ -8,8 +8,10 @@ pub use chunked::{
     DEFAULT_UPLOAD_CHUNK_SIZE,
 };
 pub use client::{
-    extract_tar_atomic, pack_paths_to_tar, unpack_tar_strict, ArtifactClient, ClientError,
-    FetchOptions, FetchResult, HandoffOutcome,
+    extract_tar_atomic, pack_paths_to_tar, pack_paths_to_tar_with_compression,
+    should_compress_paths, unpack_tar_strict, ArtifactClient, ClientError, CompressionMode,
+    FetchOptions, FetchResult, HandoffOutcome, DEFAULT_ZSTD_LEVEL, MAX_ZSTD_LEVEL, MIN_ZSTD_LEVEL,
+    ZSTD_MAGIC,
 };
 pub use daemon::{
     build_daemon_router, build_peer_router, CachedBlob, DaemonConfig, DaemonState, HandoffRequest,

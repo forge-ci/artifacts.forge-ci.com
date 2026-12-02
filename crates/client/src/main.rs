@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use forge_artifact::{
-    build_daemon_router, extract_tar_atomic, pack_paths_to_tar, ArtifactClient, DaemonConfig,
-    DaemonState, FetchOptions,
+    build_daemon_router, build_peer_router, ArtifactClient, DaemonConfig, DaemonState,
+    FetchOptions, UploadPriority, DEFAULT_LOCAL_CACHE_MAX_BYTES, DEFAULT_LOCAL_CACHE_TTL_SECS,
 };
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -53,6 +53,26 @@ enum Command {
         /// Allow legacy filesystem-path POST /handoff (defaults to true only on loopback binds).
         #[arg(long, env = "FORGE_ARTIFACT_ALLOW_PATH_HANDOFF")]
         allow_path_handoff: Option<bool>,
+        /// Maximum bytes retained in the local completed-artifact LRU cache (0 disables caching).
+        #[arg(
+            long,
+            env = "FORGE_ARTIFACT_LOCAL_CACHE_MAX_BYTES",
+            default_value_t = DEFAULT_LOCAL_CACHE_MAX_BYTES
+        )]
+        local_cache_max_bytes: u64,
+        /// TTL in seconds for entries in the local completed-artifact LRU cache.
+        #[arg(
+            long,
+            env = "FORGE_ARTIFACT_LOCAL_CACHE_TTL_SECS",
+            default_value_t = DEFAULT_LOCAL_CACHE_TTL_SECS
+        )]
+        local_cache_ttl_secs: u64,
+        /// Optional read-only LAN listener serving only `GET /v1/local/{*key}` and `GET /healthz`.
+        #[arg(long, env = "FORGE_ARTIFACT_PEER_BIND")]
+        peer_bind: Option<SocketAddr>,
+        /// Optional peer runner daemon URL (e.g. `http://192.168.1.56:7892`) for LAN fallback.
+        #[arg(long, env = "FORGE_ARTIFACT_PEER_URL")]
+        peer_url: Option<String>,
     },
     /// Hand off a file or directory bundle to the runner's async uploader daemon (instant return).
     Handoff {
@@ -80,8 +100,11 @@ enum Command {
         ttl_secs: Option<u64>,
         #[arg(long, default_value_t = true)]
         fallback_direct: bool,
+        /// Upload queue priority tier (`high`, `normal`, `low`).
+        #[arg(long, value_enum, default_value_t = UploadPriority::Normal)]
+        priority: UploadPriority,
     },
-    /// Fetch an artifact (direct R2 redirect or live cut-through stalled HTTP stream).
+    /// Fetch an artifact (local/LAN cache, direct R2 redirect, or live cut-through stalled HTTP stream).
     Fetch {
         #[arg(long)]
         key: String,
@@ -90,6 +113,8 @@ enum Command {
         out: PathBuf,
         #[arg(long)]
         extract: bool,
+        #[arg(long, env = "FORGE_ARTIFACT_UPLOADER_URL")]
+        daemon_url: Option<String>,
         #[arg(
             long,
             env = "FORGE_ARTIFACT_CACHE_URL",
@@ -120,6 +145,14 @@ enum Command {
     },
 }
 
+fn resolve_daemon_url(cli_val: Option<String>) -> Option<String> {
+    cli_val.filter(|s| !s.trim().is_empty()).or_else(|| {
+        std::env::var("FORGE_ARTIFACT_DAEMON_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    })
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -139,6 +172,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_concurrent_uploads,
             max_local_spool_bytes,
             allow_path_handoff,
+            local_cache_max_bytes,
+            local_cache_ttl_secs,
+            peer_bind,
+            peer_url,
         } => {
             let token = if let Some(path) = upload_token_file {
                 std::fs::read_to_string(path)?.trim().to_string()
@@ -149,14 +186,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             cfg.max_concurrent_uploads = max_concurrent_uploads;
             cfg.max_local_spool_bytes = max_local_spool_bytes;
             cfg.allow_path_handoff = allow_path_handoff.unwrap_or_else(|| bind.ip().is_loopback());
+            cfg.local_cache_max_bytes = local_cache_max_bytes;
+            cfg.local_cache_ttl = Duration::from_secs(local_cache_ttl_secs);
+            cfg.peer_url = peer_url.filter(|s| !s.trim().is_empty());
+
             let state = DaemonState::new(cfg).await?;
             let listener = tokio::net::TcpListener::bind(bind).await?;
             info!(
                 %bind,
                 allow_path_handoff = state.config.allow_path_handoff,
+                local_cache_max_bytes = state.config.local_cache_max_bytes,
+                local_cache_ttl_secs = state.config.local_cache_ttl.as_secs(),
+                peer_url = state.config.peer_url.as_deref().unwrap_or(""),
                 "forge-artifact daemon listening"
             );
-            axum::serve(listener, build_daemon_router(state)).await?;
+
+            if let Some(pbind) = peer_bind {
+                let peer_listener = tokio::net::TcpListener::bind(pbind).await?;
+                info!(%pbind, "forge-artifact read-only peer LAN listener active");
+                let main_fut = axum::serve(listener, build_daemon_router(state.clone()));
+                let peer_fut = axum::serve(peer_listener, build_peer_router(state));
+                tokio::try_join!(main_fut, peer_fut)?;
+            } else {
+                axum::serve(listener, build_daemon_router(state)).await?;
+            }
         }
         Command::Handoff {
             key,
@@ -168,63 +221,61 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             token,
             ttl_secs,
             fallback_direct,
+            priority,
         } => {
-            let effective_daemon_url = daemon_url.filter(|s| !s.trim().is_empty()).or_else(|| {
-                std::env::var("FORGE_ARTIFACT_DAEMON_URL")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            });
+            let effective_daemon_url = resolve_daemon_url(daemon_url);
             let client = ArtifactClient::new(cache_url, token)?;
-            let (src_file, move_source, _tmp_guard) = if raw_file && paths.len() == 1 {
-                (paths[0].clone(), false, None)
+            let outcome = if raw_file && paths.len() == 1 {
+                client
+                    .handoff_with_priority(
+                        effective_daemon_url.as_deref(),
+                        &key,
+                        &paths[0],
+                        ttl_secs,
+                        false,
+                        fallback_direct,
+                        priority,
+                    )
+                    .await?
             } else {
-                let tmp_path = std::env::temp_dir()
-                    .join(format!("forge-artifact-{}.tar", uuid::Uuid::new_v4()));
-                pack_paths_to_tar(base_dir.as_deref(), &paths, &tmp_path)?;
-                (tmp_path.clone(), true, Some(tmp_path))
+                client
+                    .handoff_paths_streaming(
+                        effective_daemon_url.as_deref(),
+                        &key,
+                        base_dir.as_deref(),
+                        &paths,
+                        ttl_secs,
+                        fallback_direct,
+                        priority,
+                    )
+                    .await?
             };
-
-            let outcome = client
-                .handoff(
-                    effective_daemon_url.as_deref(),
-                    &key,
-                    &src_file,
-                    ttl_secs,
-                    move_source,
-                    fallback_direct,
-                )
-                .await?;
-            if let Some(tmp) = _tmp_guard {
-                let _ = std::fs::remove_file(tmp);
-            }
             println!("{}", serde_json::to_string_pretty(&outcome)?);
         }
         Command::Fetch {
             key,
             out,
             extract,
+            daemon_url,
             cache_url,
             token,
             wait_secs,
             expected_sha256,
         } => {
+            let effective_daemon_url = resolve_daemon_url(daemon_url);
             let client = ArtifactClient::new(cache_url, token)?;
             let opts = FetchOptions {
                 wait_for_registration: Duration::from_secs(wait_secs),
                 expected_sha256,
+                daemon_url: effective_daemon_url,
                 ..Default::default()
             };
-            if extract {
-                let tmp_tar = std::env::temp_dir()
-                    .join(format!("forge-artifact-fetch-{}.tar", uuid::Uuid::new_v4()));
-                let res = client.fetch(&key, &tmp_tar, opts).await?;
-                extract_tar_atomic(&tmp_tar, &out)?;
-                let _ = std::fs::remove_file(&tmp_tar);
-                println!("{}", serde_json::to_string_pretty(&res)?);
+            let res = if extract {
+                client.fetch_extract(&key, &out, opts).await?
             } else {
-                let res = client.fetch(&key, &out, opts).await?;
-                println!("{}", serde_json::to_string_pretty(&res)?);
-            }
+                client.fetch(&key, &out, opts).await?
+            };
+            println!("{}", serde_json::to_string_pretty(&res)?);
         }
         Command::Sweep {
             cache_url,

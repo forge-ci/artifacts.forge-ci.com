@@ -5,9 +5,10 @@ use axum::extract::Path as AxumPath;
 use axum::routing::get;
 use axum::{http::StatusCode, Router};
 use forge_artifact::{
-    build_daemon_router, extract_tar_atomic, pack_paths_to_tar, ArtifactClient,
-    ChunkedUploadOptions, DaemonConfig, DaemonState, FetchOptions, HandoffOutcome, JobStatus,
-    DEFAULT_UPLOAD_CHUNK_SIZE,
+    build_daemon_router, build_peer_router, extract_tar_atomic, pack_paths_to_tar,
+    upload_file_chunked, ArtifactClient, ChunkedUploadOptions, ChunkedUploadRequest, ClientError,
+    DaemonConfig, DaemonState, FetchOptions, HandoffOutcome, JobStatus, UploadPriority,
+    DEFAULT_FIRST_CHUNK_SIZE, DEFAULT_UPLOAD_CHUNK_SIZE,
 };
 use forge_artifacts_core::memory_store::InMemoryObjectStore;
 use forge_artifacts_core::{ArtifactRegistry, AuthConfig, JanitorConfig, RegistryConfig};
@@ -81,6 +82,7 @@ async fn daemon_01_instant_handoff_overlaps_slow_upload_and_live_fetch() {
     let mut dcfg = DaemonConfig::new(&srv_url, "up-secret", tmp.path().join("daemon-spool"));
     dcfg.upload_chunk_size = 64 * 1024;
     dcfg.test_chunk_delay = Some(Duration::from_millis(25));
+    dcfg.local_cache_max_bytes = 0; // Explicitly verify immediate spool cleanup when cache disabled.
     let dstate = DaemonState::new(dcfg).await.unwrap();
     let d_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let d_addr = d_listener.local_addr().unwrap();
@@ -222,6 +224,7 @@ async fn daemon_02_offline_retry_crash_recovery_and_r2_direct_fetch() {
             ttl_secs: Some(600),
             content_type: None,
             move_source: true,
+            priority: UploadPriority::Normal,
         })
         .await
         .unwrap();
@@ -338,6 +341,7 @@ async fn daemon_03_local_spool_cap_rejects_overflow() {
             ttl_secs: None,
             content_type: None,
             move_source: false,
+            priority: UploadPriority::Normal,
         })
         .await
         .unwrap_err();
@@ -388,6 +392,7 @@ async fn daemon_04_streaming_http_handoff_to_live_fetch() {
     dcfg.allow_path_handoff = false;
     dcfg.upload_chunk_size = 64 * 1024;
     dcfg.test_chunk_delay = Some(Duration::from_millis(20));
+    dcfg.local_cache_max_bytes = 0;
     let dstate = DaemonState::new(dcfg).await.unwrap();
     let d_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let d_addr = d_listener.local_addr().unwrap();
@@ -539,6 +544,7 @@ async fn daemon_06_path_handoff_rejected_when_disabled() {
             ttl_secs: None,
             content_type: None,
             move_source: false,
+            priority: UploadPriority::Normal,
         })
         .send()
         .await
@@ -606,12 +612,15 @@ async fn daemon_07_multi_chunk_9mib_default_4mib_chunks_with_live_cut_through_fe
         .await;
     });
 
-    // Keep default 4 MiB chunk size (`DEFAULT_UPLOAD_CHUNK_SIZE`) with 60ms delay per chunk.
+    // Keep default adaptive 512 KiB -> 8 MiB chunk sizes (`DEFAULT_UPLOAD_CHUNK_SIZE`) with 60ms delay per chunk.
     let mut dcfg = DaemonConfig::new(&srv_url, "up-secret", tmp.path().join("daemon-spool"));
+    assert_eq!(dcfg.upload_first_chunk_size, DEFAULT_FIRST_CHUNK_SIZE);
+    assert_eq!(dcfg.upload_first_chunk_size, 512 * 1024);
     assert_eq!(dcfg.upload_chunk_size, DEFAULT_UPLOAD_CHUNK_SIZE);
-    assert_eq!(dcfg.upload_chunk_size, 4 * 1024 * 1024);
+    assert_eq!(dcfg.upload_chunk_size, 8 * 1024 * 1024);
     dcfg.test_chunk_delay = Some(Duration::from_millis(60));
     dcfg.allow_path_handoff = false;
+    dcfg.local_cache_max_bytes = 0;
     let dstate = DaemonState::new(dcfg).await.unwrap();
     let dstate_check = dstate.clone();
     let d_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -807,5 +816,1274 @@ async fn daemon_08_direct_chunked_upload_multi_chunk_and_zero_byte() {
     assert_eq!(
         live_store.get_bytes("soldr/8008/1/empty.bin").unwrap(),
         Vec::<u8>::new()
+    );
+}
+
+/// 9. Issue #3: Zero-temp-file streaming `handoff_paths_streaming` & streaming extract-on-download
+///    `fetch_extract` over `stream_lease`, `r2_direct`, and `local_lan` (plus `--fallback-direct`).
+#[tokio::test]
+async fn daemon_09_zero_temp_streaming_handoff_and_streaming_extract_on_download() {
+    let tmp = TempDir::new().unwrap();
+    let r2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let r2_addr = r2_listener.local_addr().unwrap();
+    let live_store = Arc::new(InMemoryObjectStore::new(format!(
+        "http://{r2_addr}/forge-ci-artifacts"
+    )));
+    let r2_store_ref = live_store.clone();
+    tokio::spawn(async move {
+        let r = Router::new().route(
+            "/forge-ci-artifacts/{*key}",
+            get(move |AxumPath(k): AxumPath<String>| {
+                let s = r2_store_ref.clone();
+                async move {
+                    match s.get_bytes(&k) {
+                        Some(b) => (StatusCode::OK, b),
+                        None => (StatusCode::NOT_FOUND, Vec::new()),
+                    }
+                }
+            }),
+        );
+        let _ = axum::serve(r2_listener, r).await;
+    });
+
+    let registry = Arc::new(
+        ArtifactRegistry::new(
+            RegistryConfig {
+                spool_dir: tmp.path().join("server-spool"),
+                ..Default::default()
+            },
+            live_store.clone(),
+        )
+        .await
+        .unwrap(),
+    );
+    let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = srv_listener.local_addr().unwrap();
+    let srv_url = format!("http://{srv_addr}");
+    tokio::spawn(async move {
+        let _ = serve_on_listener(
+            srv_listener,
+            AppState {
+                registry,
+                auth: Arc::new(AuthConfig::from_raw_tokens(
+                    vec!["up-secret".into()],
+                    vec!["dl-secret".into()],
+                    vec![],
+                )),
+                janitor: JanitorConfig::default(),
+            },
+        )
+        .await;
+    });
+
+    let mut dcfg = DaemonConfig::new(&srv_url, "up-secret", tmp.path().join("daemon-spool"));
+    dcfg.allow_path_handoff = false;
+    dcfg.upload_chunk_size = 64 * 1024;
+    dcfg.test_chunk_delay = Some(Duration::from_millis(25));
+    let dstate = DaemonState::new(dcfg).await.unwrap();
+    let dstate_check = dstate.clone();
+    let d_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let d_addr = d_listener.local_addr().unwrap();
+    let daemon_url = format!("http://{d_addr}");
+    tokio::spawn(async move {
+        let _ = axum::serve(d_listener, build_daemon_router(dstate)).await;
+    });
+
+    // Build source directory with executable binary + nested archive (> 200 KiB total).
+    let dist_dir = tmp.path().join("dist");
+    std::fs::create_dir_all(dist_dir.join("package")).unwrap();
+    let bin_bytes = vec![0x7Fu8; 140 * 1024];
+    let zst_bytes = vec![0x28u8; 120 * 1024];
+    let bin_path = dist_dir.join("package/soldr");
+    std::fs::write(&bin_path, &bin_bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(dist_dir.join("tests.tar.zst"), &zst_bytes).unwrap();
+
+    let key = "soldr/9009/1/stream-bundle.tar";
+    let up_client = ArtifactClient::new(&srv_url, Some("up-secret".into())).unwrap();
+
+    // 1. Zero-temp-file streaming handoff directly from paths -> daemon!
+    let outcome = up_client
+        .handoff_paths_streaming(
+            Some(&daemon_url),
+            key,
+            Some(&dist_dir),
+            &[dist_dir.join("package"), dist_dir.join("tests.tar.zst")],
+            Some(1800),
+            false,
+            UploadPriority::High,
+        )
+        .await
+        .unwrap();
+    let (job_id, expected_sha) = match outcome {
+        HandoffOutcome::Daemon(r) => {
+            assert!(r.registered);
+            assert_eq!(r.priority, UploadPriority::High);
+            (r.job_id, r.sha256)
+        }
+        other => panic!("expected Daemon handoff, got {other:?}"),
+    };
+
+    // 2. Streaming extract over live `stream_lease` (no daemon_url)!
+    let dl_client = ArtifactClient::new(&srv_url, Some("dl-secret".into())).unwrap();
+    let out_stream = tmp.path().join("out-stream");
+    let res_stream = dl_client
+        .fetch_extract(
+            key,
+            &out_stream,
+            FetchOptions {
+                expected_sha256: Some(expected_sha.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_stream.mode, "stream_lease");
+    assert_eq!(res_stream.sha256, expected_sha);
+    assert_eq!(
+        std::fs::read(out_stream.join("package/soldr")).unwrap(),
+        bin_bytes
+    );
+    assert_eq!(
+        std::fs::read(out_stream.join("tests.tar.zst")).unwrap(),
+        zst_bytes
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(out_stream.join("package/soldr"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755);
+    }
+
+    // Wait for daemon upload to complete (blob transitions into local LRU cache).
+    for _ in 0..60 {
+        if dstate_check
+            .jobs
+            .read()
+            .await
+            .get(&job_id)
+            .map(|j| j.status)
+            == Some(JobStatus::Completed)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 3. Streaming extract over `r2_direct`!
+    let out_r2 = tmp.path().join("out-r2");
+    let res_r2 = dl_client
+        .fetch_extract(key, &out_r2, FetchOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(res_r2.mode, "r2_direct");
+    assert_eq!(res_r2.sha256, expected_sha);
+    assert_eq!(
+        std::fs::read(out_r2.join("package/soldr")).unwrap(),
+        bin_bytes
+    );
+
+    // 4. Streaming extract over `local_lan`!
+    let out_local = tmp.path().join("out-local");
+    let res_local = dl_client
+        .fetch_extract(
+            key,
+            &out_local,
+            FetchOptions {
+                daemon_url: Some(daemon_url.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_local.mode, "local_lan");
+    assert_eq!(res_local.sha256, expected_sha);
+    assert_eq!(
+        std::fs::read(out_local.join("package/soldr")).unwrap(),
+        bin_bytes
+    );
+
+    // 5. `--fallback-direct` on `handoff_paths_streaming` when daemon is unreachable!
+    let fallback_key = "soldr/9009/1/fallback-bundle.tar";
+    let fb_outcome = up_client
+        .handoff_paths_streaming(
+            Some("http://127.0.0.1:1"),
+            fallback_key,
+            Some(&dist_dir),
+            &[dist_dir.join("tests.tar.zst")],
+            Some(600),
+            true,
+            UploadPriority::Normal,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(fb_outcome, HandoffOutcome::DirectUpload(_)),
+        "expected DirectUpload fallback, got {fb_outcome:?}"
+    );
+    assert!(live_store.get_bytes(fallback_key).is_some());
+}
+
+/// 10. Issue #3 security & atomicity: `fetch_extract` rejects SHA-256 mismatch and `../` tar
+///     traversal, deletes staging directory, and leaves `--out` completely untouched!
+#[tokio::test]
+async fn daemon_10_streaming_extract_rejects_sha256_mismatch_and_traversal_leaving_out_untouched() {
+    let tmp = TempDir::new().unwrap();
+
+    // Build a valid tar AND an evil traversal tar.
+    let src_dir = tmp.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(src_dir.join("good.txt"), b"hello-world").unwrap();
+    let good_tar_path = tmp.path().join("good.tar");
+    pack_paths_to_tar(Some(&src_dir), &[src_dir.join("good.txt")], &good_tar_path).unwrap();
+    let good_tar_bytes = std::fs::read(&good_tar_path).unwrap();
+
+    // Hand-craft a raw tar with `../escape.txt` header.
+    let evil_tar_bytes = {
+        let mut header = [0u8; 512];
+        let name = b"../escape.txt";
+        header[..name.len()].copy_from_slice(name);
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        header[124..136].copy_from_slice(b"00000000005\0");
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[148..156].copy_from_slice(b"        ");
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let cksum: u32 = header.iter().map(|&b| b as u32).sum();
+        header[148..156].copy_from_slice(format!("{cksum:06o}\0 ").as_bytes());
+        let mut out = Vec::new();
+        out.extend_from_slice(&header);
+        out.extend_from_slice(b"pwned");
+        out.resize(1024 + 1024, 0);
+        out
+    };
+    let evil_sha = hex::encode(Sha256::digest(&evil_tar_bytes));
+
+    // Mock local daemon serving both keys.
+    let good_ref = Arc::new(good_tar_bytes);
+    let evil_ref = Arc::new(evil_tar_bytes);
+    let evil_sha_ref = Arc::new(evil_sha);
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_url = format!("http://{mock_addr}");
+    let router = Router::new()
+        .route(
+            "/v1/local/test/corrupt.tar",
+            get({
+                let data = good_ref.clone();
+                move || {
+                    let data = data.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [(
+                                axum::http::HeaderName::from_static("x-artifact-sha256"),
+                                axum::http::HeaderValue::from_static(
+                                    "0000000000000000000000000000000000000000000000000000000000000000",
+                                ),
+                            )],
+                            (*data).clone(),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/local/test/evil.tar",
+            get({
+                let data = evil_ref.clone();
+                let sha = evil_sha_ref.clone();
+                move || {
+                    let data = data.clone();
+                    let sha = sha.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [(
+                                axum::http::HeaderName::from_static("x-artifact-sha256"),
+                                axum::http::HeaderValue::from_str(&sha).unwrap(),
+                            )],
+                            (*data).clone(),
+                        )
+                    }
+                }
+            }),
+        );
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, router).await;
+    });
+
+    // Pre-populate `--out` with a sentinel file that MUST remain untouched on both failures!
+    let out_parent = tmp.path().join("workspace");
+    let out_dir = out_parent.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::write(out_dir.join("sentinel.txt"), b"must-remain-untouched").unwrap();
+
+    let client = ArtifactClient::new("http://127.0.0.1:1", None).unwrap();
+
+    // 1. Corrupted SHA-256 rejected!
+    let err1 = client
+        .fetch_extract(
+            "test/corrupt.tar",
+            &out_dir,
+            FetchOptions {
+                daemon_url: Some(mock_url.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err1, ClientError::DigestMismatch { .. }),
+        "got {err1:?}"
+    );
+    assert_eq!(
+        std::fs::read(out_dir.join("sentinel.txt")).unwrap(),
+        b"must-remain-untouched"
+    );
+    assert!(!out_dir.join("good.txt").exists());
+
+    // 2. Tar `../escape.txt` traversal rejected!
+    let err2 = client
+        .fetch_extract(
+            "test/evil.tar",
+            &out_dir,
+            FetchOptions {
+                daemon_url: Some(mock_url),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err2, ClientError::InvalidPath(_)), "got {err2:?}");
+    assert_eq!(
+        std::fs::read(out_dir.join("sentinel.txt")).unwrap(),
+        b"must-remain-untouched"
+    );
+    assert!(!out_parent.join("escape.txt").exists());
+
+    // 3. Zero leftover `.forge-artifact-staging-*` directories in `out_parent`!
+    let entries: Vec<String> = std::fs::read_dir(&out_parent)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["out".to_string()]);
+}
+
+/// 11. Issue #2 (client side): Adaptive `512 KiB -> 8 MiB` chunk ramp + pipelined concurrent
+///     chunks (`N=3`) AND automatic `409 offset_mismatch` sequential fallback on legacy servers!
+#[tokio::test]
+async fn daemon_11_adaptive_chunk_ramp_pipelined_concurrency_and_409_sequential_fallback() {
+    use axum::body::Bytes as AxumBytes;
+    use axum::http::HeaderMap;
+    use axum::routing::post;
+    use axum::Json;
+    use forge_artifacts_core::{
+        ArtifactPhase, RegisterResponse, UploadChunkResponse, UploadCompleteResponse,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex as StdMutex;
+
+    let tmp = TempDir::new().unwrap();
+    // 2.5 MiB payload with first_chunk=512 KiB, steady_chunk=512 KiB -> 5 chunks total
+    // (or 9.5 MiB with real 512 KiB -> 8 MiB -> 1 MiB — let's test BOTH!).
+    // Test A: Real default 512 KiB first chunk + 1 MiB steady chunks on 4.5 MiB payload -> 5 chunks
+    // (chunk 0 = 512 KiB first alone, then chunks 1..4 = 1 MiB each pipelined with N=3!).
+    let payload_len = 512 * 1024 + 4 * 1024 * 1024;
+    let payload: Vec<u8> = (0..payload_len)
+        .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+        .collect();
+    let expected_sha = hex::encode(Sha256::digest(&payload));
+    let payload_file = tmp.path().join("pipelined.bin");
+    std::fs::write(&payload_file, &payload).unwrap();
+
+    // --- Part A: Concurrent v0.4 mock server ---
+    #[derive(Default)]
+    struct ConcurrentMock {
+        chunks_received: StdMutex<Vec<(u64, usize)>>,
+        assembled: StdMutex<Vec<u8>>,
+        chunk0_done: std::sync::atomic::AtomicBool,
+        chunk0_overlap_violation: std::sync::atomic::AtomicBool,
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+    }
+    let mock = Arc::new(ConcurrentMock {
+        assembled: StdMutex::new(vec![0u8; payload_len]),
+        ..Default::default()
+    });
+
+    let c_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let c_addr = c_listener.local_addr().unwrap();
+    let c_url = format!("http://{c_addr}");
+    let c_router = Router::new()
+        .route(
+            "/v1/artifacts/register",
+            post(|| async {
+                Json(RegisterResponse {
+                    key: "test/pipe.bin".into(),
+                    upload_id: "uid-pipe".into(),
+                    state: ArtifactPhase::Pending,
+                    upload_url: "/v1/upload/test/pipe.bin".into(),
+                    download_url: "/v1/artifacts/test/pipe.bin".into(),
+                    lease_url: "/v1/lease/test/pipe.bin".into(),
+                    expires_at: "2099-01-01T00:00:00Z".into(),
+                })
+            }),
+        )
+        .route(
+            "/v1/upload-chunk/{*key}",
+            post({
+                let mock = mock.clone();
+                move |headers: HeaderMap, body: AxumBytes| {
+                    let mock = mock.clone();
+                    async move {
+                        let offset: u64 = headers
+                            .get("x-upload-offset")
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .parse()
+                            .unwrap();
+                        if offset > 0 && !mock.chunk0_done.load(Ordering::Acquire) {
+                            mock.chunk0_overlap_violation.store(true, Ordering::Release);
+                        }
+                        let cur = mock.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        mock.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+
+                        // Brief delay so concurrent tasks genuinely overlap in flight!
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+
+                        {
+                            let mut buf = mock.assembled.lock().unwrap();
+                            let start = offset as usize;
+                            buf[start..start + body.len()].copy_from_slice(&body);
+                        }
+                        mock.chunks_received
+                            .lock()
+                            .unwrap()
+                            .push((offset, body.len()));
+                        if offset == 0 {
+                            mock.chunk0_done.store(true, Ordering::Release);
+                        }
+                        mock.in_flight.fetch_sub(1, Ordering::SeqCst);
+
+                        Json(UploadChunkResponse {
+                            key: "test/pipe.bin".into(),
+                            upload_id: "uid-pipe".into(),
+                            written_bytes: offset + body.len() as u64,
+                            deduplicated: false,
+                        })
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/upload-complete/{*key}",
+            post({
+                let mock = mock.clone();
+                move || {
+                    let mock = mock.clone();
+                    async move {
+                        let buf = mock.assembled.lock().unwrap();
+                        let sha = hex::encode(Sha256::digest(&*buf));
+                        Json(UploadCompleteResponse {
+                            key: "test/pipe.bin".into(),
+                            upload_id: "uid-pipe".into(),
+                            state: ArtifactPhase::Ready,
+                            size_bytes: buf.len() as u64,
+                            sha256: sha,
+                            expires_at: "2099-01-01T00:00:00Z".into(),
+                        })
+                    }
+                }
+            }),
+        );
+    tokio::spawn(async move {
+        let _ = axum::serve(c_listener, c_router).await;
+    });
+
+    let http = reqwest::Client::new();
+    let opts = ChunkedUploadOptions {
+        first_chunk_size: DEFAULT_FIRST_CHUNK_SIZE, // 512 KiB
+        chunk_size: 1024 * 1024,                    // 1 MiB steady chunks for fast test
+        max_in_flight_chunks: 3,
+        initial_chunk_backoff: Duration::from_millis(20),
+        ..Default::default()
+    };
+    let req = ChunkedUploadRequest {
+        base_url: &c_url,
+        token: None,
+        key: "test/pipe.bin",
+        file_path: &payload_file,
+        size_bytes: payload.len() as u64,
+        sha256: &expected_sha,
+        content_type: "application/octet-stream",
+        ttl_secs: Some(600),
+        existing_upload_id: None,
+    };
+    let done = upload_file_chunked(&http, &req, &opts).await.unwrap();
+    assert_eq!(done.sha256, expected_sha);
+    assert!(
+        !mock.chunk0_overlap_violation.load(Ordering::Acquire),
+        "chunk 0 must finish BEFORE remaining chunks are pipelined!"
+    );
+    let max_seen = mock.max_in_flight.load(Ordering::SeqCst);
+    assert!(
+        (2..=3).contains(&max_seen),
+        "expected concurrent pipelining (2..=3 in-flight chunks), observed max_in_flight={max_seen}"
+    );
+    let chunks = mock.chunks_received.lock().unwrap().clone();
+    assert_eq!(chunks[0], (0, 512 * 1024), "chunk 0 must be 512 KiB");
+    assert_eq!(chunks.len(), 5);
+    assert_eq!(*mock.assembled.lock().unwrap(), payload);
+
+    // --- Part B: Legacy v0.3 strict-sequential server returning `409 offset_mismatch` ---
+    struct LegacyMock {
+        written: StdMutex<Vec<u8>>,
+        conflicts_sent: AtomicUsize,
+    }
+    let legacy = Arc::new(LegacyMock {
+        written: StdMutex::new(Vec::new()),
+        conflicts_sent: AtomicUsize::new(0),
+    });
+    let l_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let l_addr = l_listener.local_addr().unwrap();
+    let l_url = format!("http://{l_addr}");
+    let l_router = Router::new()
+        .route(
+            "/v1/artifacts/register",
+            post(|| async {
+                Json(RegisterResponse {
+                    key: "test/legacy.bin".into(),
+                    upload_id: "uid-legacy".into(),
+                    state: ArtifactPhase::Pending,
+                    upload_url: "/v1/upload/test/legacy.bin".into(),
+                    download_url: "/v1/artifacts/test/legacy.bin".into(),
+                    lease_url: "/v1/lease/test/legacy.bin".into(),
+                    expires_at: "2099-01-01T00:00:00Z".into(),
+                })
+            }),
+        )
+        .route(
+            "/v1/upload-chunk/{*key}",
+            post({
+                let legacy = legacy.clone();
+                move |headers: HeaderMap, body: AxumBytes| {
+                    let legacy = legacy.clone();
+                    async move {
+                        let offset: u64 = headers
+                            .get("x-upload-offset")
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .parse()
+                            .unwrap();
+                        // Simulate chunk 1 taking longer on the wire so chunk 2 arrives out-of-order
+                        // and deterministically triggers `409 offset_mismatch` on the legacy server!
+                        if offset == DEFAULT_FIRST_CHUNK_SIZE as u64 {
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                        }
+                        let mut buf = legacy.written.lock().unwrap();
+                        let cur = buf.len() as u64;
+                        if offset > cur {
+                            legacy.conflicts_sent.fetch_add(1, Ordering::SeqCst);
+                            return (
+                                StatusCode::CONFLICT,
+                                Json(serde_json::json!({
+                                    "error": "offset mismatch",
+                                    "code": "offset_mismatch",
+                                    "expected_offset": cur,
+                                })),
+                            );
+                        }
+                        if offset < cur {
+                            if offset + body.len() as u64 <= cur {
+                                return (
+                                    StatusCode::OK,
+                                    Json(serde_json::json!({
+                                        "key": "test/legacy.bin",
+                                        "upload_id": "uid-legacy",
+                                        "written_bytes": cur,
+                                        "deduplicated": true,
+                                    })),
+                                );
+                            }
+                            return (
+                                StatusCode::CONFLICT,
+                                Json(serde_json::json!({
+                                    "error": "offset mismatch",
+                                    "code": "offset_mismatch",
+                                    "expected_offset": cur,
+                                })),
+                            );
+                        }
+                        buf.extend_from_slice(&body);
+                        let new_len = buf.len() as u64;
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "key": "test/legacy.bin",
+                                "upload_id": "uid-legacy",
+                                "written_bytes": new_len,
+                                "deduplicated": false,
+                            })),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/upload-complete/{*key}",
+            post({
+                let legacy = legacy.clone();
+                move || {
+                    let legacy = legacy.clone();
+                    async move {
+                        let buf = legacy.written.lock().unwrap();
+                        let sha = hex::encode(Sha256::digest(&*buf));
+                        Json(UploadCompleteResponse {
+                            key: "test/legacy.bin".into(),
+                            upload_id: "uid-legacy".into(),
+                            state: ArtifactPhase::Ready,
+                            size_bytes: buf.len() as u64,
+                            sha256: sha,
+                            expires_at: "2099-01-01T00:00:00Z".into(),
+                        })
+                    }
+                }
+            }),
+        );
+    tokio::spawn(async move {
+        let _ = axum::serve(l_listener, l_router).await;
+    });
+
+    let legacy_req = ChunkedUploadRequest {
+        base_url: &l_url,
+        token: None,
+        key: "test/legacy.bin",
+        file_path: &payload_file,
+        size_bytes: payload.len() as u64,
+        sha256: &expected_sha,
+        content_type: "application/octet-stream",
+        ttl_secs: Some(600),
+        existing_upload_id: None,
+    };
+    let legacy_done = upload_file_chunked(&http, &legacy_req, &opts)
+        .await
+        .unwrap();
+    assert_eq!(legacy_done.sha256, expected_sha);
+    assert!(
+        legacy.conflicts_sent.load(Ordering::SeqCst) > 0,
+        "legacy server should have triggered 409 offset_mismatch degradation"
+    );
+    assert_eq!(*legacy.written.lock().unwrap(), payload);
+}
+
+/// 12. Issue `gh-runner#586`: Local LRU cache hits while uploading AND after completion,
+///     Range support, LRU byte-cap eviction, TTL expiry, and `fetch` local-first -> WAN fallback!
+#[tokio::test]
+async fn daemon_12_local_lru_cache_hits_eviction_ttl_and_wan_fallback() {
+    let tmp = TempDir::new().unwrap();
+    let r2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let r2_addr = r2_listener.local_addr().unwrap();
+    let live_store = Arc::new(InMemoryObjectStore::new(format!(
+        "http://{r2_addr}/forge-ci-artifacts"
+    )));
+    let r2_store_ref = live_store.clone();
+    tokio::spawn(async move {
+        let r = Router::new().route(
+            "/forge-ci-artifacts/{*key}",
+            get(move |AxumPath(k): AxumPath<String>| {
+                let s = r2_store_ref.clone();
+                async move {
+                    match s.get_bytes(&k) {
+                        Some(b) => (StatusCode::OK, b),
+                        None => (StatusCode::NOT_FOUND, Vec::new()),
+                    }
+                }
+            }),
+        );
+        let _ = axum::serve(r2_listener, r).await;
+    });
+
+    let registry = Arc::new(
+        ArtifactRegistry::new(
+            RegistryConfig {
+                spool_dir: tmp.path().join("server-spool"),
+                ..Default::default()
+            },
+            live_store.clone(),
+        )
+        .await
+        .unwrap(),
+    );
+    let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = srv_listener.local_addr().unwrap();
+    let srv_url = format!("http://{srv_addr}");
+    tokio::spawn(async move {
+        let _ = serve_on_listener(
+            srv_listener,
+            AppState {
+                registry,
+                auth: Arc::new(AuthConfig::from_raw_tokens(
+                    vec!["up-secret".into()],
+                    vec!["dl-secret".into()],
+                    vec![],
+                )),
+                janitor: JanitorConfig::default(),
+            },
+        )
+        .await;
+    });
+
+    // Configure local LRU cache to hold at most 20 KiB (fits 2 x 8 KiB artifacts, evicts 3rd!).
+    let mut dcfg = DaemonConfig::new(&srv_url, "up-secret", tmp.path().join("daemon-spool"));
+    dcfg.upload_chunk_size = 4 * 1024;
+    dcfg.test_chunk_delay = Some(Duration::from_millis(40));
+    dcfg.local_cache_max_bytes = 20 * 1024;
+    dcfg.local_cache_ttl = Duration::from_secs(60);
+    let dstate = DaemonState::new(dcfg).await.unwrap();
+    let dstate_check = dstate.clone();
+    let d_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let d_addr = d_listener.local_addr().unwrap();
+    let daemon_url = format!("http://{d_addr}");
+    tokio::spawn(async move {
+        let _ = axum::serve(d_listener, build_daemon_router(dstate)).await;
+    });
+
+    let http = reqwest::Client::new();
+    let key_a = "soldr/1200/1/a.bin";
+    let key_b = "soldr/1200/1/b.bin";
+    let key_c = "soldr/1200/1/c.bin";
+    let data_a = vec![0xAAu8; 8 * 1024];
+    let data_b = vec![0xBBu8; 8 * 1024];
+    let data_c = vec![0xCCu8; 8 * 1024];
+    let sha_a = hex::encode(Sha256::digest(&data_a));
+
+    // Hand off A -> immediately hit `GET /v1/local/{key_a}` WHILE still uploading!
+    let put_a = http
+        .put(format!("{daemon_url}/v1/handoff/{key_a}"))
+        .body(data_a.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_a.status(), StatusCode::ACCEPTED);
+    let job_a: forge_artifact::HandoffResponse = put_a.json().await.unwrap();
+
+    // Hit while uploading (full GET + Range 206)!
+    let live_local = http
+        .get(format!("{daemon_url}/v1/local/{key_a}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(live_local.status(), StatusCode::OK);
+    assert_eq!(
+        live_local
+            .headers()
+            .get("x-artifact-mode")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "local-cache"
+    );
+    assert_eq!(
+        live_local
+            .headers()
+            .get("x-artifact-sha256")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        sha_a
+    );
+    assert_eq!(
+        live_local.bytes().await.unwrap().as_ref(),
+        data_a.as_slice()
+    );
+
+    let range_resp = http
+        .get(format!("{daemon_url}/v1/local/{key_a}"))
+        .header("range", "bytes=100-199")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(range_resp.bytes().await.unwrap().len(), 100);
+
+    // Wait for A to complete uploading and move into the completed LRU cache.
+    for _ in 0..60 {
+        if dstate_check
+            .jobs
+            .read()
+            .await
+            .get(&job_a.job_id)
+            .map(|j| j.status)
+            == Some(JobStatus::Completed)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Verify A is STILL served from completed local LRU cache via `ArtifactClient::fetch` (`mode == "local_lan"`)!
+    let dl_client = ArtifactClient::new(&srv_url, Some("dl-secret".into())).unwrap();
+    let out_a = tmp.path().join("fetched-a.bin");
+    let res_a = dl_client
+        .fetch(
+            key_a,
+            &out_a,
+            FetchOptions {
+                daemon_url: Some(daemon_url.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_a.mode, "local_lan");
+    assert_eq!(res_a.sha256, sha_a);
+    assert_eq!(std::fs::read(&out_a).unwrap(), data_a);
+
+    // Upload B and wait for completion.
+    let job_b: forge_artifact::HandoffResponse = http
+        .put(format!("{daemon_url}/v1/handoff/{key_b}"))
+        .body(data_b.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for _ in 0..60 {
+        if dstate_check
+            .jobs
+            .read()
+            .await
+            .get(&job_b.job_id)
+            .map(|j| j.status)
+            == Some(JobStatus::Completed)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Touch A so B becomes the least-recently-used entry!
+    let touch_a = http
+        .get(format!("{daemon_url}/v1/local/{key_a}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(touch_a.status(), StatusCode::OK);
+    let _ = touch_a.bytes().await.unwrap();
+
+    // Upload C (8 KiB) -> total would be 24 KiB > 20 KiB cap -> B MUST be evicted while A & C stay!
+    let job_c: forge_artifact::HandoffResponse = http
+        .put(format!("{daemon_url}/v1/handoff/{key_c}"))
+        .body(data_c.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for _ in 0..60 {
+        if dstate_check
+            .jobs
+            .read()
+            .await
+            .get(&job_c.job_id)
+            .map(|j| j.status)
+            == Some(JobStatus::Completed)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert_eq!(
+        http.get(format!("{daemon_url}/v1/local/{key_a}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        http.get(format!("{daemon_url}/v1/local/{key_c}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        http.get(format!("{daemon_url}/v1/local/{key_b}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND,
+        "LRU entry B must have been evicted"
+    );
+
+    // Fetch B with `daemon_url` set -> misses local cache (404) and transparently falls back to WAN `r2_direct`!
+    let out_b = tmp.path().join("fetched-b.bin");
+    let res_b = dl_client
+        .fetch(
+            key_b,
+            &out_b,
+            FetchOptions {
+                daemon_url: Some(daemon_url.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_b.mode, "r2_direct");
+    assert_eq!(std::fs::read(&out_b).unwrap(), data_b);
+
+    // Verify TTL expiration cleans up cached blobs automatically!
+    let mut ttl_cfg = DaemonConfig::new(&srv_url, "up-secret", tmp.path().join("ttl-spool"));
+    ttl_cfg.local_cache_max_bytes = 1024 * 1024;
+    ttl_cfg.local_cache_ttl = Duration::from_millis(120);
+    let ttl_state = DaemonState::new(ttl_cfg).await.unwrap();
+    let ttl_check = ttl_state.clone();
+    let ttl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ttl_addr = ttl_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(ttl_listener, build_daemon_router(ttl_state)).await;
+    });
+
+    let key_ttl = "soldr/1200/1/ttl.bin";
+    let job_ttl: forge_artifact::HandoffResponse = http
+        .put(format!("http://{ttl_addr}/v1/handoff/{key_ttl}"))
+        .body(vec![0x55u8; 4096])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for _ in 0..40 {
+        if ttl_check
+            .jobs
+            .read()
+            .await
+            .get(&job_ttl.job_id)
+            .map(|j| j.status)
+            == Some(JobStatus::Completed)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert_eq!(
+        http.get(format!("http://{ttl_addr}/v1/local/{key_ttl}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND,
+        "expired local cache entry must return 404"
+    );
+    assert_eq!(ttl_check.local_cache_stats().await, (0, 0));
+}
+
+/// 13. Issue `gh-runner#586`: Peer-to-peer LAN proxy (`--peer-bind` read-only + `--peer-url`)
+///     with `X-Forge-Peer-Hop: 1` loop prevention!
+#[tokio::test]
+async fn daemon_13_peer_lan_proxy_read_only_and_loop_prevention() {
+    let tmp = TempDir::new().unwrap();
+
+    // Pre-bind listeners for Daemon A's read-only peer port and Daemon B's read-only peer port
+    // so both daemons can mutually point `peer_url` at each other (testing loop prevention!).
+    let peer_a_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_a_addr = peer_a_listener.local_addr().unwrap();
+    let peer_b_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_b_addr = peer_b_listener.local_addr().unwrap();
+
+    let mut cfg_a = DaemonConfig::new("http://127.0.0.1:1", "tok", tmp.path().join("spool-a"));
+    cfg_a.peer_url = Some(format!("http://{peer_b_addr}"));
+    let state_a = DaemonState::new(cfg_a).await.unwrap();
+
+    let mut cfg_b = DaemonConfig::new("http://127.0.0.1:1", "tok", tmp.path().join("spool-b"));
+    cfg_b.peer_url = Some(format!("http://{peer_a_addr}"));
+    let state_b = DaemonState::new(cfg_b).await.unwrap();
+
+    let main_a_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let main_a_addr = main_a_listener.local_addr().unwrap();
+    let main_b_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let main_b_addr = main_b_listener.local_addr().unwrap();
+
+    tokio::spawn({
+        let s = state_a.clone();
+        async move {
+            let _ = axum::serve(main_a_listener, build_daemon_router(s)).await;
+        }
+    });
+    tokio::spawn({
+        let s = state_a.clone();
+        async move {
+            let _ = axum::serve(peer_a_listener, build_peer_router(s)).await;
+        }
+    });
+    tokio::spawn({
+        let s = state_b.clone();
+        async move {
+            let _ = axum::serve(main_b_listener, build_daemon_router(s)).await;
+        }
+    });
+    tokio::spawn({
+        let s = state_b.clone();
+        async move {
+            let _ = axum::serve(peer_b_listener, build_peer_router(s)).await;
+        }
+    });
+
+    let http = reqwest::Client::new();
+
+    // 1. Read-only `--peer-bind` listener MUST NEVER expose `PUT /v1/handoff` or `POST /handoff`!
+    let put_on_peer = http
+        .put(format!("http://{peer_b_addr}/v1/handoff/soldr/1/evil.bin"))
+        .body(vec![1u8; 16])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_on_peer.status(), StatusCode::NOT_FOUND);
+    let post_on_peer = http
+        .post(format!("http://{peer_b_addr}/handoff"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_on_peer.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        http.get(format!("http://{peer_b_addr}/healthz"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // 2. Stage artifact on Daemon B -> fetch via Daemon A -> proxies from B over LAN!
+    let key = "soldr/1300/1/peer-artifact.bin";
+    let payload = vec![0x7Au8; 32 * 1024];
+    let expected_sha = hex::encode(Sha256::digest(&payload));
+    let put_b = http
+        .put(format!("http://{main_b_addr}/v1/handoff/{key}"))
+        .body(payload.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_b.status(), StatusCode::ACCEPTED);
+
+    let from_a = http
+        .get(format!("http://{main_a_addr}/v1/local/{key}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(from_a.status(), StatusCode::OK);
+    assert_eq!(
+        from_a
+            .headers()
+            .get("x-artifact-mode")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "peer-lan"
+    );
+    assert_eq!(
+        from_a
+            .headers()
+            .get("x-artifact-sha256")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        expected_sha
+    );
+    assert_eq!(from_a.bytes().await.unwrap().as_ref(), payload.as_slice());
+
+    // 3. Missing key on mutual peers A <-> B MUST NOT loop infinitely (returns 404 fast)!
+    let t0 = Instant::now();
+    let miss = http
+        .get(format!(
+            "http://{main_a_addr}/v1/local/soldr/1300/1/missing.bin"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(miss.status(), StatusCode::NOT_FOUND);
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "peer loop prevention failed; took {:?}",
+        t0.elapsed()
+    );
+}
+
+/// 14. Issue `soldr#4544`: Upload priority queue orders `high` before `normal` before `low`
+///     (FIFO within each tier) while worker slots are occupied!
+#[tokio::test]
+async fn daemon_14_upload_priority_queue_orders_high_before_normal_before_low() {
+    use axum::body::Bytes as AxumBytes;
+    use axum::routing::post;
+    use axum::Json;
+    use forge_artifacts_core::{
+        ArtifactPhase, RegisterRequest, RegisterResponse, UploadChunkResponse,
+        UploadCompleteResponse,
+    };
+    use std::sync::Mutex as StdMutex;
+    use tokio::sync::Notify;
+
+    let tmp = TempDir::new().unwrap();
+    let blocker_started = Arc::new(Notify::new());
+    let release_blocker = Arc::new(Notify::new());
+    let upload_order = Arc::new(StdMutex::new(Vec::<String>::new()));
+
+    let m_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let m_addr = m_listener.local_addr().unwrap();
+    let m_url = format!("http://{m_addr}");
+
+    let router = Router::new()
+        .route(
+            "/v1/artifacts/register",
+            post(|Json(req): Json<RegisterRequest>| async move {
+                Json(RegisterResponse {
+                    key: req.key.clone(),
+                    upload_id: format!("uid-{}", req.key),
+                    state: ArtifactPhase::Pending,
+                    upload_url: format!("/v1/upload/{}", req.key),
+                    download_url: format!("/v1/artifacts/{}", req.key),
+                    lease_url: format!("/v1/lease/{}", req.key),
+                    expires_at: "2099-01-01T00:00:00Z".into(),
+                })
+            }),
+        )
+        .route(
+            "/v1/upload-chunk/{*key}",
+            post({
+                let blocker_started = blocker_started.clone();
+                let release_blocker = release_blocker.clone();
+                let upload_order = upload_order.clone();
+                move |AxumPath(key): AxumPath<String>, body: AxumBytes| {
+                    let blocker_started = blocker_started.clone();
+                    let release_blocker = release_blocker.clone();
+                    let upload_order = upload_order.clone();
+                    async move {
+                        let short = key.rsplit('/').next().unwrap_or(&key).to_string();
+                        upload_order.lock().unwrap().push(short.clone());
+                        if short == "blocker" {
+                            blocker_started.notify_one();
+                            release_blocker.notified().await;
+                        }
+                        Json(UploadChunkResponse {
+                            key,
+                            upload_id: "uid".into(),
+                            written_bytes: body.len() as u64,
+                            deduplicated: false,
+                        })
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/upload-complete/{*key}",
+            post(|AxumPath(key): AxumPath<String>| async move {
+                Json(UploadCompleteResponse {
+                    key,
+                    upload_id: "uid".into(),
+                    state: ArtifactPhase::Ready,
+                    size_bytes: 16,
+                    sha256: "0".repeat(64),
+                    expires_at: "2099-01-01T00:00:00Z".into(),
+                })
+            }),
+        );
+    tokio::spawn(async move {
+        let _ = axum::serve(m_listener, router).await;
+    });
+
+    // Single upload worker slot so queued jobs MUST wait in the priority queue!
+    let mut dcfg = DaemonConfig::new(&m_url, "tok", tmp.path().join("prio-spool"));
+    dcfg.max_concurrent_uploads = 1;
+    let dstate = DaemonState::new(dcfg).await.unwrap();
+    let dstate_check = dstate.clone();
+    let d_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let d_addr = d_listener.local_addr().unwrap();
+    let daemon_url = format!("http://{d_addr}");
+    tokio::spawn(async move {
+        let _ = axum::serve(d_listener, build_daemon_router(dstate)).await;
+    });
+
+    let http = reqwest::Client::new();
+    let mut job_ids = Vec::new();
+
+    // 1. Enqueue blocker job and wait until the single worker is actively uploading it.
+    let resp: forge_artifact::HandoffResponse = http
+        .put(format!("{daemon_url}/v1/handoff/prio/1/blocker"))
+        .header("x-artifact-priority", "normal")
+        .body(vec![0u8; 16])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    job_ids.push(resp.job_id);
+    blocker_started.notified().await;
+
+    // 2. Enqueue mixed-priority jobs while the single worker slot is occupied!
+    let queued_specs = [
+        ("low-1", "low"),
+        ("normal-1", "normal"),
+        ("high-1", "high"),
+        ("low-2", "low"),
+        ("high-2", "high"),
+        ("normal-2", "normal"),
+    ];
+    for (name, prio) in queued_specs {
+        let r: forge_artifact::HandoffResponse = http
+            .put(format!("{daemon_url}/v1/handoff/prio/1/{name}"))
+            .header("x-artifact-priority", prio)
+            .body(vec![1u8; 16])
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r.priority.as_str(), prio);
+        job_ids.push(r.job_id);
+    }
+
+    // 3. Release blocker and wait for all 7 jobs to complete.
+    release_blocker.notify_one();
+    for _ in 0..80 {
+        let all_done = {
+            let map = dstate_check.jobs.read().await;
+            job_ids
+                .iter()
+                .all(|id| map.get(id).map(|j| j.status) == Some(JobStatus::Completed))
+        };
+        if all_done {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let observed = upload_order.lock().unwrap().clone();
+    assert_eq!(
+        observed,
+        vec!["blocker", "high-1", "high-2", "normal-1", "normal-2", "low-1", "low-2",]
     );
 }

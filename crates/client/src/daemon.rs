@@ -362,6 +362,8 @@ impl DaemonState {
                             attempts = rec.attempts,
                             "background artifact upload completed"
                         );
+                        let _ = tokio::fs::remove_file(&rec.blob_path).await;
+                        let _ = tokio::fs::remove_file(state.manifest_path(&job_id)).await;
                         {
                             let mut map = state.jobs.write().await;
                             if let Some(r) = map.get_mut(&job_id) {
@@ -370,8 +372,6 @@ impl DaemonState {
                                 r.updated_at = Utc::now();
                             }
                         }
-                        let _ = tokio::fs::remove_file(&rec.blob_path).await;
-                        let _ = tokio::fs::remove_file(state.manifest_path(&job_id)).await;
                         return;
                     }
                     Err((retryable, err_msg)) => {

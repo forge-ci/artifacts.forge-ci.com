@@ -117,17 +117,18 @@ impl ObjectStore for InMemoryObjectStore {
         if delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
-        let prev = self
-            .fail_next_puts
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-                if v > 0 {
-                    Some(v - 1)
-                } else {
-                    None
-                }
-            });
-        if prev.is_ok() {
-            return Err(StoreError::Injected("simulated transient R2 503".into()));
+        loop {
+            let cur = self.fail_next_puts.load(Ordering::SeqCst);
+            if cur == 0 {
+                break;
+            }
+            if self
+                .fail_next_puts
+                .compare_exchange_weak(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return Err(StoreError::Injected("simulated transient R2 503".into()));
+            }
         }
 
         let bytes = tokio::fs::read(file_path).await?;

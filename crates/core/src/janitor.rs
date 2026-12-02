@@ -151,6 +151,7 @@ pub async fn run_janitor_sweep(
     }
 
     if !include_r2 {
+        registry.stats.record_janitor_sweep(report.clone(), false);
         return Ok(report);
     }
 
@@ -248,6 +249,7 @@ pub async fn run_janitor_sweep(
         report.deleted_keys.push(obj.key.clone());
         if !dry_run {
             if let Err(e) = registry.store.delete_object(&obj.key).await {
+                total_bytes = total_bytes.saturating_add(obj.size_bytes);
                 report
                     .warnings
                     .push(format!("budget delete_object({}) failed: {e}", obj.key));
@@ -304,5 +306,6 @@ pub async fn run_janitor_sweep(
         );
     }
 
+    registry.stats.record_janitor_sweep(report.clone(), true);
     Ok(report)
 }

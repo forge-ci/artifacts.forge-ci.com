@@ -2,16 +2,24 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use bytes::Bytes;
 use chrono::Utc;
 use forge_artifacts_core::memory_store::InMemoryObjectStore;
 use forge_artifacts_core::{
-    ArtifactPhase, ArtifactRegistry, AuthConfig, JanitorConfig, LeaseResponse, MultipartUploadInfo,
-    RegisterRequest, RegisterResponse, RegistryConfig, SweepRequest,
+    AdminSummaryResponse, ArtifactPhase, ArtifactRegistry, AuthConfig, DiskUsage, JanitorConfig,
+    JanitorReport, LeaseResponse, MultipartUploadInfo, OidcConfig, OidcExchange,
+    OidcExchangeResponse, RegisterRequest, RegisterResponse, RegistryConfig, Role,
+    ScopedTokenConfig, SweepRequest,
 };
 use forge_artifacts_server::{serve_on_listener, AppState};
 use futures::StreamExt;
 use reqwest::{Client, StatusCode};
+use rsa::pkcs1v15::SigningKey;
+use rsa::signature::{SignatureEncoding, Signer};
+use rsa::traits::PublicKeyParts;
+use rsa::RsaPrivateKey;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1119,6 +1127,860 @@ async fn adv_15_r2_fault_retry_aggressive_janitor_and_restart_hydration() {
     assert_eq!(
         hydrated.headers().get("x-artifact-sha256").unwrap(),
         sha.as_str()
+    );
+}
+
+/// 16. `POST /v1/admin/janitor/sweep` honors `dry_run=true` via EITHER query string OR JSON body.
+#[tokio::test]
+async fn adv_16_janitor_sweep_dry_run_query_param_and_json_body() {
+    let auth = AuthConfig::from_raw_tokens(vec![], vec![], vec!["adm-tok".into()]);
+    let h = TestHarness::start_with_auth(auth, |_, _| {}).await;
+
+    let now = Utc::now();
+    let expired_key = "soldr/1016/1/expired.tar";
+    h.store.insert_raw(
+        expired_key,
+        vec![7u8; 2048],
+        sha256_hex(&vec![7u8; 2048]),
+        now - chrono::Duration::hours(30),
+        now - chrono::Duration::hours(1),
+    );
+
+    // 1. Query string `?dry_run=true` with empty body must NOT mutate R2.
+    let q_dry: JanitorReport = h
+        .http
+        .post(h.url("/v1/admin/janitor/sweep?dry_run=true"))
+        .bearer_auth("adm-tok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(q_dry.dry_run);
+    assert_eq!(q_dry.r2_expired_deleted, 1);
+    assert!(
+        h.store.get_bytes(expired_key).is_some(),
+        "?dry_run=true must not delete R2 objects"
+    );
+
+    // 2. JSON body `{"dry_run": true}` must also NOT mutate R2.
+    let b_dry: JanitorReport = h
+        .http
+        .post(h.url("/v1/admin/janitor/sweep"))
+        .bearer_auth("adm-tok")
+        .json(&serde_json::json!({ "dry_run": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(b_dry.dry_run);
+    assert_eq!(b_dry.r2_expired_deleted, 1);
+    assert!(h.store.get_bytes(expired_key).is_some());
+
+    // 3. Query string `?dry_run=false` executes deletion.
+    let real: JanitorReport = h
+        .http
+        .post(h.url("/v1/admin/janitor/sweep?dry_run=false"))
+        .bearer_auth("adm-tok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!real.dry_run);
+    assert_eq!(real.r2_expired_deleted, 1);
+    assert!(h.store.get_bytes(expired_key).is_none());
+}
+
+/// 17. `GET /v1/admin/summary`, Prometheus `GET /metrics`, counters, janitor snapshot, and SLO alerts.
+#[tokio::test]
+async fn adv_17_admin_summary_prometheus_metrics_and_slo_alerts() {
+    let auth = AuthConfig::from_raw_tokens(
+        vec!["up-tok".into()],
+        vec!["dl-tok".into()],
+        vec!["adm-tok".into()],
+    );
+    let h = TestHarness::start_with_auth(auth, |rcfg, jcfg| {
+        rcfg.r2_commit_retries = 2;
+        rcfg.r2_commit_retry_backoff = Duration::from_millis(10);
+        jcfg.max_r2_bytes = 50_000;
+        jcfg.fallback_r2_ttl = Duration::from_secs(43_200);
+    })
+    .await;
+
+    // Role enforcement on /v1/admin/summary.
+    assert_eq!(
+        h.http
+            .get(h.url("/v1/admin/summary"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        h.http
+            .get(h.url("/v1/admin/summary"))
+            .bearer_auth("up-tok")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 1. Live streamed upload with 1 transient R2 commit error + 1 live stream lease + 1 R2 redirect.
+    h.store.set_fail_next_puts(1);
+    let payload = deterministic_payload(32 * 1024);
+    let expected_sha = sha256_hex(&payload);
+    let key = "soldr/1017/1/telemetry.tar";
+
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    let up_client = h.http.clone();
+    let up_url = h.url(&format!("/v1/upload/{key}"));
+    let sha_up = expected_sha.clone();
+    let up_task = tokio::spawn(async move {
+        up_client
+            .put(&up_url)
+            .bearer_auth("up-tok")
+            .header("x-artifact-sha256", sha_up)
+            .body(reqwest::Body::wrap_stream(tokio_stream_from_mpsc(rx)))
+            .send()
+            .await
+            .unwrap()
+    });
+
+    tx.send(Ok(Bytes::copy_from_slice(&payload[..8 * 1024])))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let dl_client = h.http.clone();
+    let dl_url = h.url(&format!("/v1/artifacts/{key}"));
+    let dl_task = tokio::spawn(async move {
+        let resp = dl_client
+            .get(&dl_url)
+            .bearer_auth("dl-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        resp.bytes().await.unwrap()
+    });
+
+    tx.send(Ok(Bytes::copy_from_slice(&payload[8 * 1024..])))
+        .await
+        .unwrap();
+    drop(tx);
+
+    assert_eq!(up_task.await.unwrap().status(), StatusCode::OK);
+    let streamed = dl_task.await.unwrap();
+    assert_eq!(streamed.len(), payload.len());
+
+    // Subsequent GET hits R2 redirect.
+    let r2_resp = h
+        .http
+        .get(h.url(&format!("/v1/artifacts/{key}")))
+        .bearer_auth("dl-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2_resp.status(), StatusCode::FOUND);
+
+    // Trigger 1 failed upload (bad SHA-256).
+    let fail_resp = h
+        .http
+        .put(h.url("/v1/upload/soldr/1017/1/bad.tar"))
+        .bearer_auth("up-tok")
+        .header("x-artifact-sha256", "f".repeat(64))
+        .body(vec![1u8; 512])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fail_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Run admin sweep so last_janitor_sweep is populated.
+    let sweep_resp = h
+        .http
+        .post(h.url("/v1/admin/janitor/sweep"))
+        .bearer_auth("adm-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sweep_resp.status(), StatusCode::OK);
+
+    // Verify GET /v1/admin/summary counters, disk metrics, and janitor snapshot.
+    let summary: AdminSummaryResponse = h
+        .http
+        .get(h.url("/v1/admin/summary"))
+        .bearer_auth("adm-tok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(summary.service, "artifacts.forge-ci.com");
+    assert_eq!(summary.max_r2_bytes, 50_000);
+    assert_eq!(summary.r2_ttl_secs, 43_200);
+    #[cfg(unix)]
+    assert!(summary.spool_disk_total_bytes > 0);
+    assert_eq!(summary.counters.uploads_started, 2);
+    assert_eq!(summary.counters.uploads_completed, 1);
+    assert_eq!(summary.counters.uploads_failed, 1);
+    assert_eq!(summary.counters.stream_leases_granted, 1);
+    assert_eq!(summary.counters.r2_redirects_granted, 1);
+    assert_eq!(
+        summary.counters.bytes_uploaded_total,
+        (payload.len() + 512) as u64
+    );
+    assert_eq!(summary.counters.bytes_streamed_total, payload.len() as u64);
+    assert_eq!(summary.counters.r2_commit_errors, 1);
+    let snap = summary
+        .last_janitor_sweep
+        .as_ref()
+        .expect("last_janitor_sweep populated");
+    assert!(snap.completed_at_unix > 0);
+    assert_eq!(snap.report.r2_bytes_after, payload.len() as u64);
+
+    // Verify Prometheus /metrics exposition format.
+    let metrics_resp = h
+        .http
+        .get(h.url("/metrics"))
+        .bearer_auth("dl-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let ct = metrics_resp
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(ct.starts_with("text/plain"));
+    let metrics_text = metrics_resp.text().await.unwrap();
+    assert!(metrics_text.contains("forge_artifacts_uploads_started_total 2"));
+    assert!(metrics_text.contains("forge_artifacts_uploads_completed_total 1"));
+    assert!(metrics_text.contains("forge_artifacts_uploads_failed_total 1"));
+    assert!(metrics_text.contains("forge_artifacts_stream_leases_granted_total 1"));
+    assert!(metrics_text.contains("forge_artifacts_r2_redirects_granted_total 1"));
+    assert!(metrics_text.contains("forge_artifacts_r2_commit_errors_total 1"));
+    assert!(metrics_text.contains(&format!(
+        "forge_artifacts_bytes_streamed_total {}",
+        payload.len()
+    )));
+    assert!(metrics_text.contains("forge_artifacts_spool_disk_total_bytes "));
+    assert!(metrics_text.contains(&format!("forge_artifacts_r2_bytes_after {}", payload.len())));
+
+    // Trigger all 3 SLO alerts: spool_disk_high, r2_budget_exceeded, janitor_warnings.
+    h.state
+        .registry
+        .stats
+        .set_disk_usage_override(Some(DiskUsage {
+            total_bytes: 10_000_000,
+            used_bytes: 8_200_000,
+            free_bytes: 1_800_000,
+            utilization_pct: 82.0,
+        }));
+    h.state.registry.stats.record_janitor_sweep(
+        JanitorReport {
+            r2_bytes_after: 90_000, // > 50_000 max_r2_bytes
+            warnings: vec!["simulated R2 warning".into()],
+            ..Default::default()
+        },
+        true,
+    );
+
+    let degraded: AdminSummaryResponse = h
+        .http
+        .get(h.url("/v1/admin/summary"))
+        .bearer_auth("adm-tok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(degraded.status, "degraded");
+    let codes: Vec<&str> = degraded.alerts.iter().map(|a| a.code.as_str()).collect();
+    assert_eq!(
+        codes,
+        vec!["spool_disk_high", "r2_budget_exceeded", "janitor_warnings"]
+    );
+
+    let metrics_degraded = h
+        .http
+        .get(h.url("/metrics"))
+        .bearer_auth("dl-tok")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(metrics_degraded.contains("forge_artifacts_alerts_active 3"));
+}
+
+/// 18. Multi-tenant scoped tokens enforce strict key-prefix isolation and block traversal bypasses.
+#[tokio::test]
+async fn adv_18_multi_tenant_scoped_tokens_enforce_prefix_isolation() {
+    let auth = AuthConfig::from_raw_tokens(vec![], vec![], vec!["adm-tok".into()])
+        .with_scoped_tokens(vec![
+            ScopedTokenConfig {
+                token: "soldr-tok".into(),
+                role: Role::Upload,
+                key_prefixes: Some(vec!["forge-ci/soldr/".into()]),
+                subject: Some("forge-ci/soldr".into()),
+            },
+            ScopedTokenConfig {
+                token: "web-dl-tok".into(),
+                role: Role::Download,
+                key_prefixes: Some(vec!["forge-ci/web/".into()]),
+                subject: Some("forge-ci/web".into()),
+            },
+        ]);
+    let h = TestHarness::start_with_auth(auth, |_, _| {}).await;
+
+    let allowed_key = "forge-ci/soldr/42/mac.tar";
+    let cross_repo_key = "forge-ci/other/42/mac.tar";
+    let prefix_confusion_key = "forge-ci/soldr-evil/42/mac.tar";
+    let payload = b"scoped-artifact-bytes".to_vec();
+
+    // Allowed prefix: register -> upload -> head -> lease -> get -> stream -> delete all succeed.
+    let reg = h
+        .http
+        .post(h.url("/v1/artifacts/register"))
+        .bearer_auth("soldr-tok")
+        .json(&RegisterRequest {
+            key: allowed_key.into(),
+            expected_size: Some(payload.len() as u64),
+            expected_sha256: Some(sha256_hex(&payload)),
+            ttl_secs: Some(600),
+            content_type: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), StatusCode::CREATED);
+    let reg_body: RegisterResponse = reg.json().await.unwrap();
+
+    let up = h
+        .http
+        .put(h.url(&format!("/v1/upload/{allowed_key}")))
+        .bearer_auth("soldr-tok")
+        .header("x-upload-id", &reg_body.upload_id)
+        .body(payload.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up.status(), StatusCode::OK);
+
+    assert_eq!(
+        h.http
+            .head(h.url(&format!("/v1/artifacts/{allowed_key}")))
+            .bearer_auth("soldr-tok")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        h.http
+            .post(h.url(&format!("/v1/lease/{allowed_key}")))
+            .bearer_auth("soldr-tok")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        h.http
+            .get(h.url(&format!("/v1/artifacts/{allowed_key}")))
+            .bearer_auth("soldr-tok")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FOUND
+    );
+    assert_eq!(
+        h.http
+            .get(h.url(&format!("/v1/stream/{allowed_key}")))
+            .bearer_auth("soldr-tok")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FOUND
+    );
+
+    // Cross-repo / cross-org access rejected with 403 on EVERY endpoint!
+    assert_eq!(
+        h.http
+            .post(h.url("/v1/artifacts/register"))
+            .bearer_auth("soldr-tok")
+            .json(&RegisterRequest {
+                key: cross_repo_key.into(),
+                expected_size: None,
+                expected_sha256: None,
+                ttl_secs: None,
+                content_type: None,
+            })
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.http
+            .put(h.url(&format!("/v1/upload/{cross_repo_key}")))
+            .bearer_auth("soldr-tok")
+            .body("x")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.http
+            .put(h.url(&format!("/v1/upload/{prefix_confusion_key}")))
+            .bearer_auth("soldr-tok")
+            .body("x")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.http
+            .post(h.url(&format!("/v1/lease/{cross_repo_key}")))
+            .bearer_auth("soldr-tok")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.http
+            .get(h.url(&format!("/v1/artifacts/{cross_repo_key}")))
+            .bearer_auth("soldr-tok")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.http
+            .get(h.url(&format!("/v1/stream/{cross_repo_key}")))
+            .bearer_auth("soldr-tok")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.http
+            .head(h.url(&format!("/v1/artifacts/{cross_repo_key}")))
+            .bearer_auth("soldr-tok")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.http
+            .delete(h.url(&format!("/v1/artifacts/{cross_repo_key}")))
+            .bearer_auth("soldr-tok")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Path traversal bypass attempt rejected with 400 on JSON register AND raw HTTP PUT!
+    assert_eq!(
+        h.http
+            .post(h.url("/v1/artifacts/register"))
+            .bearer_auth("soldr-tok")
+            .json(&RegisterRequest {
+                key: "forge-ci/soldr/../other/42/escape.tar".into(),
+                expected_size: None,
+                expected_sha256: None,
+                ttl_secs: None,
+                content_type: None,
+            })
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    {
+        let mut raw = TcpStream::connect(h.addr).await.unwrap();
+        let req = "PUT /v1/upload/forge-ci/soldr/../other/escape.tar HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer soldr-tok\r\nContent-Length: 1\r\n\r\nx";
+        raw.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 256];
+        let n = raw.read(&mut buf).await.unwrap();
+        let line = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            line.starts_with("HTTP/1.1 400") || line.starts_with("HTTP/1.1 403"),
+            "traversal PUT must be 400/403, got: {line}"
+        );
+    }
+
+    // Download-only scoped token cannot upload even inside its own prefix, and cannot download other prefix.
+    assert_eq!(
+        h.http
+            .put(h.url("/v1/upload/forge-ci/web/1/a.tar"))
+            .bearer_auth("web-dl-tok")
+            .body("x")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.http
+            .get(h.url(&format!("/v1/artifacts/{allowed_key}")))
+            .bearer_auth("web-dl-tok")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Allowed DELETE succeeds.
+    assert_eq!(
+        h.http
+            .delete(h.url(&format!("/v1/artifacts/{allowed_key}")))
+            .bearer_auth("soldr-tok")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+}
+
+fn sign_test_rs256_jwt(
+    key: &RsaPrivateKey,
+    kid: &str,
+    alg: &str,
+    claims: &serde_json::Value,
+) -> String {
+    let header = serde_json::json!({
+        "alg": alg,
+        "typ": "JWT",
+        "kid": kid,
+    });
+    let header_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
+    let payload_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap());
+    let signing_input = format!("{header_b64}.{payload_b64}");
+    let signing_key = SigningKey::<Sha256>::new(key.clone());
+    let sig = signing_key.sign(signing_input.as_bytes());
+    let sig_b64 = URL_SAFE_NO_PAD.encode(sig.to_bytes());
+    format!("{signing_input}.{sig_b64}")
+}
+
+/// 19. GitHub Actions OIDC RS256 exchange against a local mock JWKS server with ephemeral RSA keys.
+#[tokio::test]
+async fn adv_19_github_oidc_exchange_rs256_and_strict_run_prefix_scoping() {
+    // 1. When OIDC is NOT configured, POST /v1/auth/oidc returns 503 Service Unavailable.
+    let disabled_h = TestHarness::start(|_, _| {}).await;
+    assert_eq!(
+        disabled_h
+            .http
+            .post(disabled_h.url("/v1/auth/oidc"))
+            .bearer_auth("anything")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    // 2. Generate ephemeral 2048-bit RSA keypair + a rogue second keypair for invalid-sig tests.
+    let mut rng = rand::thread_rng();
+    let good_key = RsaPrivateKey::new(&mut rng, 2048).expect("generate 2048-bit RSA key");
+    let rogue_key = RsaPrivateKey::new(&mut rng, 2048).expect("generate rogue RSA key");
+
+    let n_b64 = URL_SAFE_NO_PAD.encode(good_key.n().to_bytes_be());
+    let e_b64 = URL_SAFE_NO_PAD.encode(good_key.e().to_bytes_be());
+    let jwks_json = serde_json::json!({
+        "keys": [{
+            "kty": "RSA",
+            "kid": "gh-key-1",
+            "alg": "RS256",
+            "use": "sig",
+            "n": n_b64,
+            "e": e_b64,
+        }]
+    });
+
+    let jwks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let jwks_addr = jwks_listener.local_addr().unwrap();
+    let jwks_router = axum::Router::new().route(
+        "/.well-known/jwks",
+        axum::routing::get(move || {
+            let doc = jwks_json.clone();
+            async move { axum::Json(doc) }
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(jwks_listener, jwks_router).await;
+    });
+
+    let oidc_cfg = OidcConfig::new(
+        b"ephemeral-hmac-signing-secret-for-oidc-tests".to_vec(),
+        Some("https://artifacts.forge-ci.com".into()),
+        vec!["forge-ci".into()],
+        Some(format!("http://{jwks_addr}/.well-known/jwks")),
+        Some(7200),
+    );
+    let auth = AuthConfig::from_raw_tokens(vec![], vec![], vec!["adm-tok".into()])
+        .with_oidc(OidcExchange::new(oidc_cfg).unwrap());
+    let h = TestHarness::start_with_auth(auth, |_, _| {}).await;
+
+    let now = Utc::now().timestamp() as u64;
+    let valid_jwt = sign_test_rs256_jwt(
+        &good_key,
+        "gh-key-1",
+        "RS256",
+        &serde_json::json!({
+            "iss": "https://token.actions.githubusercontent.com",
+            "aud": "https://artifacts.forge-ci.com",
+            "exp": now + 300,
+            "nbf": now - 5,
+            "repository": "forge-ci/soldr",
+            "repository_owner": "forge-ci",
+            "run_id": "987654"
+        }),
+    );
+
+    // Valid OIDC JWT mints a short-lived scoped Upload token!
+    let ex_resp = h
+        .http
+        .post(h.url("/v1/auth/oidc"))
+        .json(&serde_json::json!({ "token": valid_jwt }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ex_resp.status(), StatusCode::OK);
+    let minted: OidcExchangeResponse = ex_resp.json().await.unwrap();
+    assert!(minted.token.starts_with("fo1."));
+    assert_eq!(minted.role, Role::Upload);
+    assert_eq!(
+        minted.key_prefixes,
+        vec![
+            "soldr/987654/".to_string(),
+            "forge-ci/soldr/987654/".to_string()
+        ]
+    );
+
+    // Minted token can upload + download under BOTH `<repo_name>/<run_id>/` and `<owner>/<repo_name>/<run_id>/`.
+    let up1 = h
+        .http
+        .put(h.url("/v1/upload/soldr/987654/macos-arm64.tar"))
+        .bearer_auth(&minted.token)
+        .body("run-987654-short")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up1.status(), StatusCode::OK);
+    let dl1 = h
+        .http
+        .get(h.url("/v1/artifacts/soldr/987654/macos-arm64.tar"))
+        .bearer_auth(&minted.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl1.status(), StatusCode::FOUND);
+
+    let up2 = h
+        .http
+        .put(h.url("/v1/upload/forge-ci/soldr/987654/linux-x64.tar"))
+        .bearer_auth(&minted.token)
+        .body("run-987654-full")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up2.status(), StatusCode::OK);
+
+    // Minted token MUST be rejected (403) on another run_id, another repo, and admin endpoints!
+    assert_eq!(
+        h.http
+            .put(h.url("/v1/upload/soldr/987655/other-run.tar"))
+            .bearer_auth(&minted.token)
+            .body("nope")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.http
+            .put(h.url("/v1/upload/other-repo/987654/other.tar"))
+            .bearer_auth(&minted.token)
+            .body("nope")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.http
+            .get(h.url("/v1/admin/summary"))
+            .bearer_auth(&minted.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Adversarial OIDC exchange rejections:
+    // a) Invalid signature (rogue key) -> 401
+    let bad_sig_jwt = sign_test_rs256_jwt(
+        &rogue_key,
+        "gh-key-1",
+        "RS256",
+        &serde_json::json!({
+            "iss": "https://token.actions.githubusercontent.com",
+            "aud": "https://artifacts.forge-ci.com",
+            "exp": now + 300,
+            "repository": "forge-ci/soldr",
+            "repository_owner": "forge-ci",
+            "run_id": "987654"
+        }),
+    );
+    assert_eq!(
+        h.http
+            .post(h.url("/v1/auth/oidc"))
+            .bearer_auth(&bad_sig_jwt)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // b) Wrong audience -> 401
+    let wrong_aud_jwt = sign_test_rs256_jwt(
+        &good_key,
+        "gh-key-1",
+        "RS256",
+        &serde_json::json!({
+            "iss": "https://token.actions.githubusercontent.com",
+            "aud": "https://wrong-aud.example.com",
+            "exp": now + 300,
+            "repository": "forge-ci/soldr",
+            "repository_owner": "forge-ci",
+            "run_id": "987654"
+        }),
+    );
+    assert_eq!(
+        h.http
+            .post(h.url("/v1/auth/oidc"))
+            .bearer_auth(&wrong_aud_jwt)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // c) Disallowed repository_owner -> 403
+    let bad_owner_jwt = sign_test_rs256_jwt(
+        &good_key,
+        "gh-key-1",
+        "RS256",
+        &serde_json::json!({
+            "iss": "https://token.actions.githubusercontent.com",
+            "aud": "https://artifacts.forge-ci.com",
+            "exp": now + 300,
+            "repository": "evil-org/soldr",
+            "repository_owner": "evil-org",
+            "run_id": "987654"
+        }),
+    );
+    assert_eq!(
+        h.http
+            .post(h.url("/v1/auth/oidc"))
+            .bearer_auth(&bad_owner_jwt)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // d) Expired JWT -> 401
+    let expired_jwt = sign_test_rs256_jwt(
+        &good_key,
+        "gh-key-1",
+        "RS256",
+        &serde_json::json!({
+            "iss": "https://token.actions.githubusercontent.com",
+            "aud": "https://artifacts.forge-ci.com",
+            "exp": now - 10,
+            "repository": "forge-ci/soldr",
+            "repository_owner": "forge-ci",
+            "run_id": "987654"
+        }),
+    );
+    assert_eq!(
+        h.http
+            .post(h.url("/v1/auth/oidc"))
+            .bearer_auth(&expired_jwt)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // e) Algorithm confusion (`alg: none`) -> 401
+    let alg_none_jwt = sign_test_rs256_jwt(
+        &good_key,
+        "gh-key-1",
+        "none",
+        &serde_json::json!({
+            "iss": "https://token.actions.githubusercontent.com",
+            "aud": "https://artifacts.forge-ci.com",
+            "exp": now + 300,
+            "repository": "forge-ci/soldr",
+            "repository_owner": "forge-ci",
+            "run_id": "987654"
+        }),
+    );
+    assert_eq!(
+        h.http
+            .post(h.url("/v1/auth/oidc"))
+            .bearer_auth(&alg_none_jwt)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
     );
 }
 

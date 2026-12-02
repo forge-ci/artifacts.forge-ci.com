@@ -24,6 +24,7 @@ use crate::protocol::{
     DEFAULT_TTL_SECS, MAX_TTL_SECS,
 };
 use crate::r2::{ObjectStore, StoreError};
+use crate::telemetry::ServiceStats;
 
 /// Size of disk read chunks streamed to HTTP downloaders (64 KiB).
 pub const STREAM_CHUNK_SIZE: usize = 64 * 1024;
@@ -130,6 +131,7 @@ pub struct ArtifactEntry {
     pub active_stream_leases: AtomicUsize,
     pub spool_unlinked: AtomicBool,
     pub metrics: Arc<ArtifactMetrics>,
+    pub stats: Arc<ServiceStats>,
 }
 
 impl ArtifactEntry {
@@ -214,6 +216,7 @@ impl ArtifactEntry {
         };
         if changed {
             self.metrics.uploads_failed.fetch_add(1, Ordering::Relaxed);
+            self.stats.uploads_failed.fetch_add(1, Ordering::Relaxed);
             self.maybe_unlink_spool();
         }
     }
@@ -360,6 +363,7 @@ pub struct ArtifactRegistry {
     pub entries: RwLock<HashMap<String, Arc<ArtifactEntry>>>,
     pub store: Arc<dyn ObjectStore>,
     pub metrics: Arc<ArtifactMetrics>,
+    pub stats: Arc<ServiceStats>,
 }
 
 impl ArtifactRegistry {
@@ -381,6 +385,7 @@ impl ArtifactRegistry {
             entries: RwLock::new(HashMap::new()),
             store,
             metrics: Arc::new(ArtifactMetrics::new_default()),
+            stats: Arc::new(ServiceStats::new()),
         })
     }
 
@@ -480,6 +485,7 @@ impl ArtifactRegistry {
             active_stream_leases: AtomicUsize::new(0),
             spool_unlinked: AtomicBool::new(false),
             metrics: self.metrics.clone(),
+            stats: self.stats.clone(),
         });
         map.insert(key, entry.clone());
         Ok(entry)
@@ -592,6 +598,7 @@ impl ArtifactRegistry {
             })?;
 
         self.metrics.uploads_started.fetch_add(1, Ordering::Relaxed);
+        self.stats.uploads_started.fetch_add(1, Ordering::Relaxed);
         let guard = UploadSessionGuard::new(entry.clone());
         Ok((entry, file, guard))
     }
@@ -648,6 +655,7 @@ impl ArtifactRegistry {
             active_stream_leases: AtomicUsize::new(0),
             spool_unlinked: AtomicBool::new(false),
             metrics: self.metrics.clone(),
+            stats: self.stats.clone(),
         })
     }
 
@@ -691,6 +699,9 @@ impl ArtifactRegistry {
         })?;
         hasher.update(chunk);
         self.metrics.add_spool_bytes(chunk.len() as u64);
+        self.stats
+            .bytes_uploaded_total
+            .fetch_add(chunk.len() as u64, Ordering::Relaxed);
 
         let new_written = {
             let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -809,6 +820,7 @@ impl ArtifactRegistry {
                     break;
                 }
                 Err(e) => {
+                    self.stats.r2_commit_errors.fetch_add(1, Ordering::Relaxed);
                     warn!(
                         key = %entry.key,
                         attempt,
@@ -847,6 +859,7 @@ impl ArtifactRegistry {
         self.metrics
             .uploads_completed
             .fetch_add(1, Ordering::Relaxed);
+        self.stats.uploads_completed.fetch_add(1, Ordering::Relaxed);
         info!(key = %entry.key, bytes = total_bytes, sha256 = %digest_hex, "artifact committed to R2");
 
         // Dropping `_commit_pin` decrements `active_stream_leases` and automatically
@@ -921,6 +934,7 @@ impl ArtifactRegistry {
                 active_stream_leases: AtomicUsize::new(0),
                 spool_unlinked: AtomicBool::new(true),
                 metrics: self.metrics.clone(),
+                stats: self.stats.clone(),
             });
             let mut map = self.entries.write().await;
             let inserted = map.entry(key).or_insert_with(|| entry).clone();
@@ -949,6 +963,9 @@ impl ArtifactRegistry {
                     .presign_get_url(&entry.key, self.config.presign_ttl_secs)?;
                 self.metrics
                     .r2_redirects_served
+                    .fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .r2_redirects_granted
                     .fetch_add(1, Ordering::Relaxed);
                 Ok(crate::protocol::LeaseResponse::RedirectR2 {
                     key: entry.key.clone(),
@@ -1018,6 +1035,9 @@ impl ArtifactRegistry {
                     self.metrics
                         .r2_redirects_served
                         .fetch_add(1, Ordering::Relaxed);
+                    self.stats
+                        .r2_redirects_granted
+                        .fetch_add(1, Ordering::Relaxed);
                     return Ok(ResolveOutcome::RedirectR2 {
                         key: entry.key.clone(),
                         url,
@@ -1040,6 +1060,9 @@ impl ArtifactRegistry {
                         .fetch_add(1, Ordering::Relaxed);
                     self.metrics
                         .stream_downloads_started
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.stats
+                        .stream_leases_granted
                         .fetch_add(1, Ordering::Relaxed);
                     let guard = SpoolLeaseGuard {
                         entry: entry.clone(),
@@ -1153,6 +1176,10 @@ impl SpoolByteStream {
                         }
                         buf.truncate(n);
                         st.offset += n as u64;
+                        entry
+                            .stats
+                            .bytes_streamed_total
+                            .fetch_add(n as u64, Ordering::Relaxed);
                         return Ok(Some((Bytes::from(buf), st)));
                     }
 

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,6 +9,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, head, post, put};
 use axum::{Json, Router};
+use bytes::Bytes;
 use http_body_util::BodyExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -16,9 +18,10 @@ use tower_http::trace::TraceLayer;
 use tracing::{error, info, warn};
 
 use forge_artifacts_core::{
-    run_janitor_sweep, ArtifactPhase, ArtifactRegistry, AuthConfig, ByteRange, JanitorConfig,
-    RegisterRequest, RegisterResponse, ResolveOutcome, Role, SpoolByteStream, SpoolError,
-    SweepRequest, UploadCompleteResponse,
+    compute_service_alerts, run_janitor_sweep, validate_artifact_key, AdminSummaryResponse,
+    ArtifactPhase, ArtifactRegistry, AuthConfig, AuthPrincipal, ByteRange, JanitorConfig,
+    OidcError, RegisterRequest, RegisterResponse, ResolveOutcome, Role, SpoolByteStream,
+    SpoolError, SweepRequest, UploadCompleteResponse,
 };
 
 #[derive(Clone)]
@@ -107,29 +110,60 @@ fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
         .map(str::trim)
 }
 
-fn require_role(auth: &AuthConfig, headers: &HeaderMap, role: Role) -> Result<(), Response> {
+fn require_role(
+    auth: &AuthConfig,
+    headers: &HeaderMap,
+    role: Role,
+) -> Result<AuthPrincipal, Response> {
     let token = extract_bearer(headers);
-    if auth.is_authorized(token, role) {
-        Ok(())
-    } else if token.is_none() {
-        Err(error_response(
+    let Some(principal) = auth.authenticate_token(token) else {
+        return Err(error_response(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
-            "missing Bearer token",
-        ))
-    } else {
-        Err(error_response(
+            if token.is_none() {
+                "missing Bearer token"
+            } else {
+                "invalid or expired Bearer token"
+            },
+        ));
+    };
+    if !principal.has_role(role) {
+        return Err(error_response(
             StatusCode::FORBIDDEN,
             "forbidden",
             "insufficient token permissions",
-        ))
+        ));
     }
+    Ok(principal)
+}
+
+fn require_key_access(
+    auth: &AuthConfig,
+    headers: &HeaderMap,
+    role: Role,
+    raw_key: &str,
+) -> Result<AuthPrincipal, Response> {
+    let principal = require_role(auth, headers, role)?;
+    let normalized = validate_artifact_key(raw_key)
+        .map_err(|e| spool_err_to_response(SpoolError::BadRequest(e.to_string())))?;
+    if !principal.allows_key(&normalized) {
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "key_prefix_forbidden",
+            format!(
+                "token subject '{}' is not permitted to access key '{normalized}'",
+                principal.subject
+            ),
+        ));
+    }
+    Ok(principal)
 }
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(handle_healthz))
         .route("/metrics", get(handle_metrics))
+        .route("/v1/auth/oidc", post(handle_oidc_exchange))
         .route("/v1/artifacts/register", post(handle_register))
         .route("/v1/upload/{*key}", put(handle_upload))
         .route("/v1/lease/{*key}", post(handle_lease))
@@ -137,6 +171,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/artifacts/{*key}", get(handle_download))
         .route("/v1/artifacts/{*key}", head(handle_head))
         .route("/v1/artifacts/{*key}", delete(handle_delete))
+        .route("/v1/admin/summary", get(handle_admin_summary))
         .route("/v1/admin/janitor/sweep", post(handle_janitor_sweep))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -163,17 +198,388 @@ async fn handle_healthz(State(state): State<AppState>) -> impl IntoResponse {
     })
 }
 
+async fn build_admin_summary(state: &AppState) -> AdminSummaryResponse {
+    let active_entries = state.registry.entries.read().await.len();
+    let m = state.registry.metrics_snapshot();
+    let disk = state
+        .registry
+        .stats
+        .disk_usage(&state.registry.config.spool_dir);
+    let counters = state.registry.stats.counters_snapshot();
+    let last_janitor_sweep = state.registry.stats.last_janitor_snapshot();
+    let alerts = compute_service_alerts(
+        disk.utilization_pct,
+        state.janitor.max_r2_bytes,
+        last_janitor_sweep.as_ref(),
+    );
+    let status = if alerts.is_empty() { "ok" } else { "degraded" };
+
+    AdminSummaryResponse {
+        status: status.to_string(),
+        service: "artifacts.forge-ci.com".to_string(),
+        uptime_secs: state.registry.stats.uptime_secs(),
+        active_entries,
+        active_stream_leases: m.active_stream_leases,
+        spool_bytes_live: m.spool_bytes_live,
+        spool_disk_total_bytes: disk.total_bytes,
+        spool_disk_used_bytes: disk.used_bytes,
+        spool_disk_free_bytes: disk.free_bytes,
+        spool_utilization_pct: disk.utilization_pct,
+        max_r2_bytes: state.janitor.max_r2_bytes,
+        r2_ttl_secs: state.janitor.fallback_r2_ttl.as_secs(),
+        counters,
+        last_janitor_sweep,
+        alerts,
+    }
+}
+
+async fn handle_admin_summary(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_role(&state.auth, &headers, Role::Admin) {
+        return resp;
+    }
+    Json(build_admin_summary(&state).await).into_response()
+}
+
 async fn handle_metrics(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(resp) = require_role(&state.auth, &headers, Role::Download) {
         return resp;
     }
-    let active_entries = state.registry.entries.read().await.len();
+    let summary = build_admin_summary(&state).await;
     let m = state.registry.metrics_snapshot();
-    Json(serde_json::json!({
-        "active_entries": active_entries,
-        "metrics": m,
-    }))
-    .into_response()
+    let r2_bytes_after = summary
+        .last_janitor_sweep
+        .as_ref()
+        .map(|s| s.report.r2_bytes_after)
+        .unwrap_or(0);
+    let r2_objects_scanned = summary
+        .last_janitor_sweep
+        .as_ref()
+        .map(|s| s.report.r2_objects_scanned)
+        .unwrap_or(0);
+
+    let mut out = String::with_capacity(2048);
+    let _ = writeln!(
+        out,
+        "# HELP forge_artifacts_uptime_seconds Process uptime in seconds."
+    );
+    let _ = writeln!(out, "# TYPE forge_artifacts_uptime_seconds gauge");
+    let _ = writeln!(
+        out,
+        "forge_artifacts_uptime_seconds {}",
+        summary.uptime_secs
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP forge_artifacts_active_entries Number of in-memory artifact entries."
+    );
+    let _ = writeln!(out, "# TYPE forge_artifacts_active_entries gauge");
+    let _ = writeln!(
+        out,
+        "forge_artifacts_active_entries {}",
+        summary.active_entries
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP forge_artifacts_active_stream_leases Active cut-through stream leases."
+    );
+    let _ = writeln!(out, "# TYPE forge_artifacts_active_stream_leases gauge");
+    let _ = writeln!(
+        out,
+        "forge_artifacts_active_stream_leases {}",
+        summary.active_stream_leases
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP forge_artifacts_spool_bytes_live Live bytes currently spooled on local disk."
+    );
+    let _ = writeln!(out, "# TYPE forge_artifacts_spool_bytes_live gauge");
+    let _ = writeln!(
+        out,
+        "forge_artifacts_spool_bytes_live {}",
+        summary.spool_bytes_live
+    );
+
+    let _ = writeln!(out, "# HELP forge_artifacts_spool_disk_total_bytes Total capacity of the spool filesystem in bytes.");
+    let _ = writeln!(out, "# TYPE forge_artifacts_spool_disk_total_bytes gauge");
+    let _ = writeln!(
+        out,
+        "forge_artifacts_spool_disk_total_bytes {}",
+        summary.spool_disk_total_bytes
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP forge_artifacts_spool_disk_used_bytes Used bytes on the spool filesystem."
+    );
+    let _ = writeln!(out, "# TYPE forge_artifacts_spool_disk_used_bytes gauge");
+    let _ = writeln!(
+        out,
+        "forge_artifacts_spool_disk_used_bytes {}",
+        summary.spool_disk_used_bytes
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP forge_artifacts_spool_disk_free_bytes Available bytes on the spool filesystem."
+    );
+    let _ = writeln!(out, "# TYPE forge_artifacts_spool_disk_free_bytes gauge");
+    let _ = writeln!(
+        out,
+        "forge_artifacts_spool_disk_free_bytes {}",
+        summary.spool_disk_free_bytes
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP forge_artifacts_spool_utilization_pct Spool filesystem utilization percentage."
+    );
+    let _ = writeln!(out, "# TYPE forge_artifacts_spool_utilization_pct gauge");
+    let _ = writeln!(
+        out,
+        "forge_artifacts_spool_utilization_pct {:.2}",
+        summary.spool_utilization_pct
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP forge_artifacts_max_r2_bytes Configured R2 storage budget in bytes."
+    );
+    let _ = writeln!(out, "# TYPE forge_artifacts_max_r2_bytes gauge");
+    let _ = writeln!(out, "forge_artifacts_max_r2_bytes {}", summary.max_r2_bytes);
+
+    let _ = writeln!(out, "# HELP forge_artifacts_r2_bytes_after R2 storage bytes remaining after last janitor sweep.");
+    let _ = writeln!(out, "# TYPE forge_artifacts_r2_bytes_after gauge");
+    let _ = writeln!(out, "forge_artifacts_r2_bytes_after {r2_bytes_after}");
+
+    let _ = writeln!(out, "# HELP forge_artifacts_r2_objects_scanned R2 object count observed during last janitor sweep.");
+    let _ = writeln!(out, "# TYPE forge_artifacts_r2_objects_scanned gauge");
+    let _ = writeln!(
+        out,
+        "forge_artifacts_r2_objects_scanned {r2_objects_scanned}"
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP forge_artifacts_alerts_active Number of currently active SLO alerts."
+    );
+    let _ = writeln!(out, "# TYPE forge_artifacts_alerts_active gauge");
+    let _ = writeln!(
+        out,
+        "forge_artifacts_alerts_active {}",
+        summary.alerts.len()
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP forge_artifacts_uploads_started_total Total uploads started."
+    );
+    let _ = writeln!(out, "# TYPE forge_artifacts_uploads_started_total counter");
+    let _ = writeln!(
+        out,
+        "forge_artifacts_uploads_started_total {}",
+        summary.counters.uploads_started
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP forge_artifacts_uploads_completed_total Total uploads committed to R2."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE forge_artifacts_uploads_completed_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "forge_artifacts_uploads_completed_total {}",
+        summary.counters.uploads_completed
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP forge_artifacts_uploads_failed_total Total failed uploads."
+    );
+    let _ = writeln!(out, "# TYPE forge_artifacts_uploads_failed_total counter");
+    let _ = writeln!(
+        out,
+        "forge_artifacts_uploads_failed_total {}",
+        summary.counters.uploads_failed
+    );
+
+    let _ = writeln!(out, "# HELP forge_artifacts_stream_leases_granted_total Total cut-through stream leases granted.");
+    let _ = writeln!(
+        out,
+        "# TYPE forge_artifacts_stream_leases_granted_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "forge_artifacts_stream_leases_granted_total {}",
+        summary.counters.stream_leases_granted
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP forge_artifacts_r2_redirects_granted_total Total presigned R2 redirects granted."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE forge_artifacts_r2_redirects_granted_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "forge_artifacts_r2_redirects_granted_total {}",
+        summary.counters.r2_redirects_granted
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP forge_artifacts_bytes_uploaded_total Total artifact bytes uploaded."
+    );
+    let _ = writeln!(out, "# TYPE forge_artifacts_bytes_uploaded_total counter");
+    let _ = writeln!(
+        out,
+        "forge_artifacts_bytes_uploaded_total {}",
+        summary.counters.bytes_uploaded_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP forge_artifacts_bytes_streamed_total Total artifact bytes streamed from spool."
+    );
+    let _ = writeln!(out, "# TYPE forge_artifacts_bytes_streamed_total counter");
+    let _ = writeln!(
+        out,
+        "forge_artifacts_bytes_streamed_total {}",
+        summary.counters.bytes_streamed_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP forge_artifacts_r2_commit_errors_total Total R2 commit attempt errors."
+    );
+    let _ = writeln!(out, "# TYPE forge_artifacts_r2_commit_errors_total counter");
+    let _ = writeln!(
+        out,
+        "forge_artifacts_r2_commit_errors_total {}",
+        summary.counters.r2_commit_errors
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP forge_artifacts_spools_unlinked_total Total local spool files unlinked."
+    );
+    let _ = writeln!(out, "# TYPE forge_artifacts_spools_unlinked_total counter");
+    let _ = writeln!(
+        out,
+        "forge_artifacts_spools_unlinked_total {}",
+        m.spools_unlinked
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP forge_artifacts_reader_stall_waits_total Total reader wait cycles on live streams."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE forge_artifacts_reader_stall_waits_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "forge_artifacts_reader_stall_waits_total {}",
+        m.reader_stall_waits
+    );
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(out))
+        .unwrap()
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OidcExchangeBody {
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    jwt: Option<String>,
+}
+
+async fn handle_oidc_exchange(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(exchange) = state.auth.oidc_exchange() else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "oidc_disabled",
+            "GitHub Actions OIDC exchange is not configured on this server",
+        );
+    };
+
+    let body_token = if body.is_empty() {
+        None
+    } else {
+        match serde_json::from_slice::<OidcExchangeBody>(&body) {
+            Ok(parsed) => parsed.token.or(parsed.jwt),
+            Err(e) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_json",
+                    format!("invalid OIDC exchange request JSON: {e}"),
+                );
+            }
+        }
+    };
+
+    let raw_jwt = body_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| extract_bearer(&headers));
+
+    let Some(jwt) = raw_jwt else {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "missing_oidc_jwt",
+            "provide GitHub OIDC JWT in Authorization Bearer header or JSON body {\"token\": \"...\"}",
+        );
+    };
+
+    match exchange.exchange_jwt(jwt).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(OidcError::OwnerNotAllowed(owner)) => error_response(
+            StatusCode::FORBIDDEN,
+            "oidc_owner_forbidden",
+            format!("repository owner '{owner}' is not permitted"),
+        ),
+        Err(OidcError::Expired) => error_response(
+            StatusCode::UNAUTHORIZED,
+            "oidc_token_expired",
+            "OIDC JWT has expired",
+        ),
+        Err(OidcError::InvalidSignature) => error_response(
+            StatusCode::UNAUTHORIZED,
+            "oidc_invalid_signature",
+            "OIDC JWT signature verification failed",
+        ),
+        Err(OidcError::MalformedToken(m)) => {
+            error_response(StatusCode::UNAUTHORIZED, "oidc_malformed_token", m)
+        }
+        Err(OidcError::InvalidClaims(m)) => {
+            error_response(StatusCode::UNAUTHORIZED, "oidc_invalid_claims", m)
+        }
+        Err(OidcError::JwksFetchFailed(m)) => {
+            warn!(error = %m, "OIDC JWKS fetch failed");
+            error_response(StatusCode::BAD_GATEWAY, "oidc_jwks_unavailable", m)
+        }
+    }
 }
 
 async fn handle_register(
@@ -181,7 +587,7 @@ async fn handle_register(
     headers: HeaderMap,
     Json(req): Json<RegisterRequest>,
 ) -> Response {
-    if let Err(resp) = require_role(&state.auth, &headers, Role::Upload) {
+    if let Err(resp) = require_key_access(&state.auth, &headers, Role::Upload, &req.key) {
         return resp;
     }
     match state
@@ -218,7 +624,7 @@ async fn handle_upload(
     headers: HeaderMap,
     mut body: Body,
 ) -> Response {
-    if let Err(resp) = require_role(&state.auth, &headers, Role::Upload) {
+    if let Err(resp) = require_key_access(&state.auth, &headers, Role::Upload, &raw_key) {
         return resp;
     }
 
@@ -337,7 +743,7 @@ async fn handle_lease(
     Path(raw_key): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = require_role(&state.auth, &headers, Role::Download) {
+    if let Err(resp) = require_key_access(&state.auth, &headers, Role::Download, &raw_key) {
         return resp;
     }
     match state.registry.acquire_lease_reservation(&raw_key).await {
@@ -357,7 +763,7 @@ async fn handle_download(
     Query(query): Query<DownloadQuery>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = require_role(&state.auth, &headers, Role::Download) {
+    if let Err(resp) = require_key_access(&state.auth, &headers, Role::Download, &raw_key) {
         return resp;
     }
 
@@ -489,7 +895,7 @@ async fn handle_head(
     Path(raw_key): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = require_role(&state.auth, &headers, Role::Download) {
+    if let Err(resp) = require_key_access(&state.auth, &headers, Role::Download, &raw_key) {
         return resp;
     }
     match state.registry.lookup_or_hydrate(&raw_key).await {
@@ -525,7 +931,7 @@ async fn handle_delete(
     Path(raw_key): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = require_role(&state.auth, &headers, Role::Upload) {
+    if let Err(resp) = require_key_access(&state.auth, &headers, Role::Upload, &raw_key) {
         return resp;
     }
     match state.registry.delete_artifact(&raw_key).await {
@@ -538,17 +944,40 @@ async fn handle_delete(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct SweepQuery {
+    #[serde(default)]
+    dry_run: Option<bool>,
+    #[serde(default)]
+    include_r2: Option<bool>,
+}
+
 async fn handle_janitor_sweep(
     State(state): State<AppState>,
+    Query(query): Query<SweepQuery>,
     headers: HeaderMap,
-    body: Option<Json<SweepRequest>>,
+    body: Bytes,
 ) -> Response {
     if let Err(resp) = require_role(&state.auth, &headers, Role::Admin) {
         return resp;
     }
-    let req = body.map(|b| b.0).unwrap_or_default();
-    let include_r2 = req.include_r2.unwrap_or(true);
-    match run_janitor_sweep(&state.registry, &state.janitor, req.dry_run, include_r2).await {
+    let body_req: SweepRequest = if body.is_empty() {
+        SweepRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(req) => req,
+            Err(e) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_json",
+                    format!("invalid sweep request JSON: {e}"),
+                );
+            }
+        }
+    };
+    let dry_run = query.dry_run.unwrap_or(false) || body_req.dry_run;
+    let include_r2 = query.include_r2.or(body_req.include_r2).unwrap_or(true);
+    match run_janitor_sweep(&state.registry, &state.janitor, dry_run, include_r2).await {
         Ok(report) => Json(report).into_response(),
         Err(e) => spool_err_to_response(SpoolError::Store(e)),
     }

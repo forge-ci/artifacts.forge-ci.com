@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use forge_artifacts_core::{
-    ArtifactRegistry, AuthConfig, JanitorConfig, ObjectStore, R2Config, R2ObjectStore,
-    RegistryConfig,
+    ArtifactRegistry, AuthConfig, JanitorConfig, ObjectStore, OidcConfig, OidcExchange, R2Config,
+    R2ObjectStore, RegistryConfig,
 };
 use forge_artifacts_server::{build_router, spawn_background_janitor, AppState};
 use tracing::info;
@@ -17,6 +17,23 @@ fn env_u64(key: &str, default: u64) -> u64 {
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(default)
+}
+
+fn env_csv_pair(primary: &str, fallback: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for key in [primary, fallback] {
+        if let Ok(v) = env::var(key) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed.to_string());
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(","))
+    }
 }
 
 #[tokio::main]
@@ -58,14 +75,60 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         failed_metadata_retention: Duration::from_secs(env_u64("FAILED_RETENTION_SECS", 600)),
     };
 
-    let auth = AuthConfig::from_csv_env(
-        env::var("ARTIFACTS_UPLOAD_TOKENS").ok().as_deref(),
-        env::var("ARTIFACTS_DOWNLOAD_TOKENS").ok().as_deref(),
-        env::var("ARTIFACTS_ADMIN_TOKENS").ok().as_deref(),
+    let upload_csv = env_csv_pair("ARTIFACTS_UPLOAD_TOKENS", "ARTIFACTS_UPLOAD_TOKEN");
+    let download_csv = env_csv_pair("ARTIFACTS_DOWNLOAD_TOKENS", "ARTIFACTS_DOWNLOAD_TOKEN");
+    let admin_csv = env_csv_pair("ARTIFACTS_ADMIN_TOKENS", "ARTIFACTS_ADMIN_TOKEN");
+
+    let mut auth = AuthConfig::from_csv_env(
+        upload_csv.as_deref(),
+        download_csv.as_deref(),
+        admin_csv.as_deref(),
     );
+
+    if let Ok(scoped_json) = env::var("ARTIFACTS_SCOPED_TOKENS_JSON") {
+        if !scoped_json.trim().is_empty() {
+            auth = auth
+                .with_scoped_tokens_json(&scoped_json)
+                .map_err(|e| format!("failed to parse ARTIFACTS_SCOPED_TOKENS_JSON: {e}"))?;
+        }
+    }
+
+    if let Ok(signing_secret) = env::var("ARTIFACTS_OIDC_SIGNING_SECRET") {
+        let trimmed = signing_secret.trim();
+        if !trimmed.is_empty() {
+            let audience = env::var("ARTIFACTS_OIDC_AUDIENCE").ok();
+            let allowed_owners: Vec<String> = env::var("ARTIFACTS_OIDC_ALLOWED_OWNERS")
+                .unwrap_or_default()
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let jwks_url = env::var("ARTIFACTS_OIDC_JWKS_URL").ok();
+            let token_ttl_secs = env::var("ARTIFACTS_OIDC_TOKEN_TTL_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok());
+            let oidc_cfg = OidcConfig::new(
+                trimmed.as_bytes().to_vec(),
+                audience,
+                allowed_owners,
+                jwks_url,
+                token_ttl_secs,
+            );
+            info!(
+                audience = %oidc_cfg.audience,
+                allowed_owners = ?oidc_cfg.allowed_owners,
+                jwks_url = %oidc_cfg.jwks_url,
+                token_ttl_secs = oidc_cfg.token_ttl_secs,
+                "GitHub Actions OIDC exchange enabled"
+            );
+            let exchange = OidcExchange::new(oidc_cfg)?;
+            auth = auth.with_oidc(exchange);
+        }
+    }
+
     if !auth.has_any_tokens() {
         return Err(
-            "refusing to start without ARTIFACTS_ADMIN_TOKENS / ARTIFACTS_UPLOAD_TOKENS / ARTIFACTS_DOWNLOAD_TOKENS"
+            "refusing to start without ARTIFACTS_ADMIN_TOKENS / ARTIFACTS_UPLOAD_TOKENS / ARTIFACTS_DOWNLOAD_TOKENS / ARTIFACTS_SCOPED_TOKENS_JSON / ARTIFACTS_OIDC_SIGNING_SECRET"
                 .into(),
         );
     }

@@ -1,0 +1,610 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, head, post, put};
+use axum::{Json, Router};
+use http_body_util::BodyExt;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::sync::oneshot;
+use tower_http::trace::TraceLayer;
+use tracing::{error, info, warn};
+
+use forge_artifacts_core::{
+    run_janitor_sweep, ArtifactPhase, ArtifactRegistry, AuthConfig, ByteRange, JanitorConfig,
+    RegisterRequest, RegisterResponse, ResolveOutcome, Role, SpoolByteStream, SpoolError,
+    SweepRequest, UploadCompleteResponse,
+};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub registry: Arc<ArtifactRegistry>,
+    pub auth: Arc<AuthConfig>,
+    pub janitor: JanitorConfig,
+}
+
+#[derive(Debug, Serialize)]
+struct ErrorBody {
+    error: String,
+    code: &'static str,
+}
+
+fn error_response(status: StatusCode, code: &'static str, msg: impl Into<String>) -> Response {
+    (
+        status,
+        Json(ErrorBody {
+            error: msg.into(),
+            code,
+        }),
+    )
+        .into_response()
+}
+
+fn spool_err_to_response(err: SpoolError) -> Response {
+    match err {
+        SpoolError::BadRequest(m) => error_response(StatusCode::BAD_REQUEST, "bad_request", m),
+        SpoolError::NotFound(m) => error_response(StatusCode::NOT_FOUND, "not_found", m),
+        SpoolError::Conflict(m) => error_response(StatusCode::CONFLICT, "conflict", m),
+        SpoolError::UploadFailed(m) => error_response(StatusCode::GONE, "upload_failed", m),
+        SpoolError::PayloadTooLarge { max_bytes } => error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            format!("artifact exceeds maximum size of {max_bytes} bytes"),
+        ),
+        SpoolError::DigestMismatch { expected, actual } => error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "digest_mismatch",
+            format!("sha256 mismatch: expected {expected}, got {actual}"),
+        ),
+        SpoolError::SizeMismatch { expected, actual } => error_response(
+            StatusCode::BAD_REQUEST,
+            "size_mismatch",
+            format!("size mismatch: expected {expected}, got {actual}"),
+        ),
+        SpoolError::UploadStalled => error_response(
+            StatusCode::REQUEST_TIMEOUT,
+            "upload_stalled",
+            "upload stalled past configured timeout",
+        ),
+        SpoolError::RangeNotSatisfiable(m) => error_response(
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            "range_not_satisfiable",
+            m,
+        ),
+        SpoolError::InvalidLease(m) => error_response(StatusCode::FORBIDDEN, "invalid_lease", m),
+        SpoolError::Io(e) => {
+            error!(error = %e, "internal spool I/O error");
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "io_error",
+                format!("internal I/O error: {e}"),
+            )
+        }
+        SpoolError::Store(e) => {
+            error!(error = %e, "object store error");
+            error_response(
+                StatusCode::BAD_GATEWAY,
+                "store_error",
+                format!("object store error: {e}"),
+            )
+        }
+    }
+}
+
+fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| {
+            s.strip_prefix("Bearer ")
+                .or_else(|| s.strip_prefix("bearer "))
+        })
+        .map(str::trim)
+}
+
+fn require_role(auth: &AuthConfig, headers: &HeaderMap, role: Role) -> Result<(), Response> {
+    let token = extract_bearer(headers);
+    if auth.is_authorized(token, role) {
+        Ok(())
+    } else if token.is_none() {
+        Err(error_response(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "missing Bearer token",
+        ))
+    } else {
+        Err(error_response(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "insufficient token permissions",
+        ))
+    }
+}
+
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(handle_healthz))
+        .route("/metrics", get(handle_metrics))
+        .route("/v1/artifacts/register", post(handle_register))
+        .route("/v1/upload/{*key}", put(handle_upload))
+        .route("/v1/lease/{*key}", post(handle_lease))
+        .route("/v1/stream/{*key}", get(handle_download))
+        .route("/v1/artifacts/{*key}", get(handle_download))
+        .route("/v1/artifacts/{*key}", head(handle_head))
+        .route("/v1/artifacts/{*key}", delete(handle_delete))
+        .route("/v1/admin/janitor/sweep", post(handle_janitor_sweep))
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+#[derive(Serialize)]
+struct HealthResponse {
+    status: &'static str,
+    service: &'static str,
+    active_entries: usize,
+    active_stream_leases: usize,
+    spool_bytes_live: u64,
+}
+
+async fn handle_healthz(State(state): State<AppState>) -> impl IntoResponse {
+    let active_entries = state.registry.entries.read().await.len();
+    let m = state.registry.metrics_snapshot();
+    Json(HealthResponse {
+        status: "ok",
+        service: "artifacts.forge-ci.com",
+        active_entries,
+        active_stream_leases: m.active_stream_leases,
+        spool_bytes_live: m.spool_bytes_live,
+    })
+}
+
+async fn handle_metrics(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_role(&state.auth, &headers, Role::Download) {
+        return resp;
+    }
+    let active_entries = state.registry.entries.read().await.len();
+    let m = state.registry.metrics_snapshot();
+    Json(serde_json::json!({
+        "active_entries": active_entries,
+        "metrics": m,
+    }))
+    .into_response()
+}
+
+async fn handle_register(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RegisterRequest>,
+) -> Response {
+    if let Err(resp) = require_role(&state.auth, &headers, Role::Upload) {
+        return resp;
+    }
+    match state
+        .registry
+        .register(
+            &req.key,
+            req.expected_size,
+            req.expected_sha256.as_deref(),
+            req.ttl_secs,
+            req.content_type,
+        )
+        .await
+    {
+        Ok(entry) => {
+            let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            let resp = RegisterResponse {
+                key: entry.key.clone(),
+                upload_id: st.upload_id.clone(),
+                state: st.phase,
+                upload_url: format!("/v1/upload/{}", entry.key),
+                download_url: format!("/v1/artifacts/{}", entry.key),
+                lease_url: format!("/v1/lease/{}", entry.key),
+                expires_at: st.expires_at.to_rfc3339(),
+            };
+            (StatusCode::CREATED, Json(resp)).into_response()
+        }
+        Err(e) => spool_err_to_response(e),
+    }
+}
+
+async fn handle_upload(
+    State(state): State<AppState>,
+    Path(raw_key): Path<String>,
+    headers: HeaderMap,
+    mut body: Body,
+) -> Response {
+    if let Err(resp) = require_role(&state.auth, &headers, Role::Upload) {
+        return resp;
+    }
+
+    let upload_id_hdr = headers
+        .get("x-upload-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    let expected_sha = headers
+        .get("x-artifact-sha256")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    let expected_size = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| {
+            headers
+                .get("x-artifact-size")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+        });
+    let ttl_secs = headers
+        .get("x-artifact-ttl-secs")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
+    let (entry, mut file, mut session_guard) = match state
+        .registry
+        .begin_upload(
+            &raw_key,
+            upload_id_hdr,
+            expected_size,
+            expected_sha,
+            ttl_secs,
+            content_type,
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return spool_err_to_response(e),
+    };
+
+    let mut hasher = Sha256::new();
+    let stall_timeout = state.registry.config.upload_stall_timeout;
+
+    loop {
+        let next_frame = tokio::time::timeout(stall_timeout, body.frame()).await;
+        match next_frame {
+            Ok(Some(Ok(frame))) => {
+                if let Some(chunk) = frame.data_ref() {
+                    if let Err(e) = state
+                        .registry
+                        .append_chunk(&entry, &mut file, &mut hasher, chunk)
+                        .await
+                    {
+                        session_guard.disarm();
+                        return spool_err_to_response(e);
+                    }
+                }
+            }
+            Ok(Some(Err(err))) => {
+                warn!(key = %entry.key, error = %err, "upload HTTP body stream error");
+                entry.mark_failed(format!("upload stream interrupted: {err}"));
+                session_guard.disarm();
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "upload_interrupted",
+                    format!("upload stream interrupted: {err}"),
+                );
+            }
+            Ok(None) => {
+                // Clean EOF on upload HTTP stream!
+                break;
+            }
+            Err(_) => {
+                warn!(key = %entry.key, "upload timed out waiting for next chunk");
+                entry.mark_failed("upload stalled past timeout");
+                session_guard.disarm();
+                return spool_err_to_response(SpoolError::UploadStalled);
+            }
+        }
+    }
+
+    match state
+        .registry
+        .finish_upload(&entry, file, hasher, session_guard)
+        .await
+    {
+        Ok((size_bytes, sha256, expires_at)) => {
+            let upload_id = entry
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .upload_id
+                .clone();
+            Json(UploadCompleteResponse {
+                key: entry.key.clone(),
+                upload_id,
+                state: ArtifactPhase::Ready,
+                size_bytes,
+                sha256,
+                expires_at: expires_at.to_rfc3339(),
+            })
+            .into_response()
+        }
+        Err(e) => spool_err_to_response(e),
+    }
+}
+
+async fn handle_lease(
+    State(state): State<AppState>,
+    Path(raw_key): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_role(&state.auth, &headers, Role::Download) {
+        return resp;
+    }
+    match state.registry.acquire_lease_reservation(&raw_key).await {
+        Ok(lease) => Json(lease).into_response(),
+        Err(e) => spool_err_to_response(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct DownloadQuery {
+    lease: Option<String>,
+}
+
+async fn handle_download(
+    State(state): State<AppState>,
+    Path(raw_key): Path<String>,
+    Query(query): Query<DownloadQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_role(&state.auth, &headers, Role::Download) {
+        return resp;
+    }
+
+    let range = match headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        Some(raw) => match ByteRange::parse(raw) {
+            Ok(r) => Some(r),
+            Err(e) => return spool_err_to_response(SpoolError::RangeNotSatisfiable(e.to_string())),
+        },
+        None => None,
+    };
+
+    let outcome = match state
+        .registry
+        .resolve_download(&raw_key, query.lease.as_deref())
+        .await
+    {
+        Ok(o) => o,
+        Err(e) => return spool_err_to_response(e),
+    };
+
+    match outcome {
+        ResolveOutcome::RedirectR2 {
+            url,
+            size_bytes,
+            sha256,
+            ..
+        } => {
+            let mut resp = Response::builder()
+                .status(StatusCode::FOUND)
+                .header(header::LOCATION, url)
+                .header("x-artifact-mode", "r2-redirect")
+                .header("x-artifact-size", size_bytes.to_string())
+                .header(header::CACHE_CONTROL, "no-store");
+            if let Some(sha) = sha256 {
+                resp = resp.header("x-artifact-sha256", sha);
+            }
+            resp.body(Body::empty()).unwrap()
+        }
+        ResolveOutcome::StreamSpool {
+            guard,
+            content_type,
+            expected_size,
+            phase,
+            ..
+        } => {
+            // Validate Range against expected_size if already known.
+            let mut effective_range = range;
+            if let (Some(mut r), Some(total)) = (range, expected_size) {
+                if r.start >= total {
+                    drop(guard);
+                    return spool_err_to_response(SpoolError::RangeNotSatisfiable(format!(
+                        "range start {} >= total size {}",
+                        r.start, total
+                    )));
+                }
+                if let Some(end) = r.end_inclusive {
+                    if end >= total {
+                        r.end_inclusive = Some(total - 1);
+                    }
+                } else {
+                    r.end_inclusive = Some(total - 1);
+                }
+                effective_range = Some(r);
+            }
+
+            let stream = SpoolByteStream::new(
+                guard,
+                effective_range,
+                state.registry.config.reader_stall_timeout,
+            );
+            let body = Body::from_stream(stream);
+
+            let status = if effective_range.is_some() {
+                StatusCode::PARTIAL_CONTENT
+            } else {
+                StatusCode::OK
+            };
+
+            let mut builder = Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, content_type)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CACHE_CONTROL, "no-store")
+                .header("x-artifact-mode", "stream-spool")
+                .header(
+                    "x-artifact-state",
+                    serde_json::to_string(&phase)
+                        .unwrap_or_default()
+                        .trim_matches('"'),
+                );
+
+            match (effective_range, expected_size) {
+                (Some(r), Some(total)) => {
+                    let end = r.end_inclusive.unwrap_or(total - 1);
+                    let len = end - r.start + 1;
+                    builder = builder
+                        .header(
+                            header::CONTENT_RANGE,
+                            format!("bytes {}-{end}/{total}", r.start),
+                        )
+                        .header(header::CONTENT_LENGTH, len.to_string());
+                }
+                (Some(r), None) => {
+                    if let Some(end) = r.end_inclusive {
+                        let len = end - r.start + 1;
+                        builder = builder
+                            .header(header::CONTENT_RANGE, format!("bytes {}-{end}/*", r.start))
+                            .header(header::CONTENT_LENGTH, len.to_string());
+                    } else {
+                        builder =
+                            builder.header(header::CONTENT_RANGE, format!("bytes {}-*/*", r.start));
+                    }
+                }
+                (None, Some(total)) => {
+                    builder = builder.header(header::CONTENT_LENGTH, total.to_string());
+                }
+                (None, None) => {
+                    // Chunked HTTP/1.1 streaming (unknown total size until uploader sends EOF).
+                }
+            }
+
+            builder.body(body).unwrap()
+        }
+    }
+}
+
+async fn handle_head(
+    State(state): State<AppState>,
+    Path(raw_key): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_role(&state.auth, &headers, Role::Download) {
+        return resp;
+    }
+    match state.registry.lookup_or_hydrate(&raw_key).await {
+        Ok(entry) => {
+            let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut builder = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(
+                    "x-artifact-state",
+                    serde_json::to_string(&st.phase)
+                        .unwrap_or_default()
+                        .trim_matches('"'),
+                )
+                .header("x-artifact-written-bytes", st.written_bytes.to_string())
+                .header("x-artifact-expires-at", st.expires_at.to_rfc3339());
+            if let Some(sz) = st.final_size.or(st.expected_size) {
+                builder = builder.header(header::CONTENT_LENGTH, sz.to_string());
+            }
+            if let Some(sha) = st.sha256.as_ref().or(st.expected_sha256.as_ref()) {
+                if let Ok(hv) = HeaderValue::from_str(sha) {
+                    builder = builder.header("x-artifact-sha256", hv);
+                }
+            }
+            builder.body(Body::empty()).unwrap()
+        }
+        Err(e) => spool_err_to_response(e),
+    }
+}
+
+async fn handle_delete(
+    State(state): State<AppState>,
+    Path(raw_key): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_role(&state.auth, &headers, Role::Upload) {
+        return resp;
+    }
+    match state.registry.delete_artifact(&raw_key).await {
+        Ok(existed) => {
+            let mut map = HashMap::new();
+            map.insert("deleted", existed);
+            Json(map).into_response()
+        }
+        Err(e) => spool_err_to_response(e),
+    }
+}
+
+async fn handle_janitor_sweep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<SweepRequest>>,
+) -> Response {
+    if let Err(resp) = require_role(&state.auth, &headers, Role::Admin) {
+        return resp;
+    }
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let include_r2 = req.include_r2.unwrap_or(true);
+    match run_janitor_sweep(&state.registry, &state.janitor, req.dry_run, include_r2).await {
+        Ok(report) => Json(report).into_response(),
+        Err(e) => spool_err_to_response(SpoolError::Store(e)),
+    }
+}
+
+/// Spawn the aggressive background janitor loops (frequent spool GC + periodic R2 TTL/budget GC).
+/// Returns a shutdown sender that cleanly stops the background tasks on drop/send.
+pub fn spawn_background_janitor(state: AppState) -> oneshot::Sender<()> {
+    let (tx, mut rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let mut spool_tick = tokio::time::interval(state.janitor.spool_interval);
+        let mut r2_tick = tokio::time::interval(state.janitor.r2_interval);
+        spool_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        r2_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Skip immediate initial ticks so startup doesn't hammer R2 before readiness.
+        spool_tick.tick().await;
+        r2_tick.tick().await;
+
+        info!(
+            spool_secs = state.janitor.spool_interval.as_secs(),
+            r2_secs = state.janitor.r2_interval.as_secs(),
+            max_r2_bytes = state.janitor.max_r2_bytes,
+            "background aggressive janitor started"
+        );
+
+        loop {
+            tokio::select! {
+                _ = &mut rx => {
+                    info!("background janitor shutting down");
+                    break;
+                }
+                _ = spool_tick.tick() => {
+                    if let Err(e) = run_janitor_sweep(&state.registry, &state.janitor, false, false).await {
+                        warn!(error = %e, "spool janitor sweep failed");
+                    }
+                }
+                _ = r2_tick.tick() => {
+                    if let Err(e) = run_janitor_sweep(&state.registry, &state.janitor, false, true).await {
+                        warn!(error = %e, "R2 janitor sweep failed");
+                    }
+                }
+            }
+        }
+    });
+    tx
+}
+
+/// Bind an `AppState` to a real loopback TCP listener for integration tests or local runs.
+pub async fn serve_on_listener(
+    listener: tokio::net::TcpListener,
+    state: AppState,
+) -> std::io::Result<()> {
+    let router = build_router(state);
+    axum::serve(listener, router).await
+}
+
+pub fn default_test_timeout() -> Duration {
+    Duration::from_secs(10)
+}

@@ -1,0 +1,47 @@
+# Render blueprint for artifacts.forge-ci.com — persistent cut-through streaming
+# artifact cache backed by a local spool disk and Cloudflare R2 (`forge-ci-artifacts`).
+services:
+  - type: web
+    name: artifacts-forge-ci-com
+    runtime: docker
+    plan: starter
+    region: oregon
+    branch: main
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    numInstances: 1 # in-flight disk spool & stream leases are per-instance
+    disk:
+      name: artifacts-spool
+      mountPath: /var/data
+      sizeGB: 10
+    domains:
+      - artifacts.forge-ci.com
+    envVars:
+      - key: SPOOL_DIR
+        value: /var/data/spool
+      - key: R2_BUCKET
+        value: forge-ci-artifacts
+      - key: R2_REGION
+        value: auto
+      - key: R2_ENDPOINT
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: ARTIFACTS_ADMIN_TOKENS
+        sync: false
+      - key: ARTIFACTS_UPLOAD_TOKENS
+        sync: false
+      - key: ARTIFACTS_DOWNLOAD_TOKENS
+        sync: false
+      - key: MAX_R2_BYTES
+        value: "8589934592" # 8 GiB cap (stays below 10 GB R2 free tier)
+      - key: DEFAULT_TTL_SECS
+        value: "86400" # 24 hours
+      - key: MAX_TTL_SECS
+        value: "259200" # 72 hours hard ceiling
+      - key: JANITOR_SPOOL_INTERVAL_SECS
+        value: "15"
+      - key: JANITOR_R2_INTERVAL_SECS
+        value: "300"

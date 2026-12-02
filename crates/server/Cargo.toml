@@ -1,0 +1,31 @@
+[package]
+name = "forge-artifacts-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "forge-artifacts-server"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+forge-artifacts-core = { path = "../core" }
+futures.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+reqwest.workspace = true
+tempfile.workspace = true

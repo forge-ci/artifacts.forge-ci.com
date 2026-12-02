@@ -1,5 +1,6 @@
 use std::io::SeekFrom;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -10,15 +11,30 @@ use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tracing::warn;
 
-/// Default per-request HTTP chunk size (4 MiB). Small enough to cross Render/Cloudflare
-/// edge proxies in ~1-2s so stalled downloaders receive live bytes immediately.
-pub const DEFAULT_UPLOAD_CHUNK_SIZE: usize = 4 * 1024 * 1024;
+/// Default first HTTP chunk size (512 KiB) so byte 0 crosses Render/Cloudflare edge proxies
+/// in `< 0.5s` and wakes stalled cut-through downloaders immediately.
+pub const DEFAULT_FIRST_CHUNK_SIZE: usize = 512 * 1024;
+
+/// Default steady-state per-request HTTP chunk size (8 MiB), matching Cloudflare R2's 8 MiB
+/// multipart part size 1:1.
+pub const DEFAULT_UPLOAD_CHUNK_SIZE: usize = 8 * 1024 * 1024;
+
+/// Default maximum concurrent in-flight chunk uploads after chunk 0 succeeds.
+pub const DEFAULT_MAX_IN_FLIGHT_CHUNKS: usize = 3;
 
 #[derive(Debug, Clone)]
 pub struct ChunkedUploadOptions {
+    /// Size of chunk 0 (default 512 KiB) for fast first-byte delivery to stalled readers.
+    pub first_chunk_size: usize,
+    /// Size of steady-state chunks after chunk 0 (default 8 MiB).
     pub chunk_size: usize,
+    /// Maximum number of concurrent in-flight chunk uploads after chunk 0 (default 3).
+    /// Automatically degrades to 1 if a legacy server returns `409 offset_mismatch`.
+    pub max_in_flight_chunks: usize,
     pub max_chunk_retries: usize,
     pub initial_chunk_backoff: Duration,
     pub max_complete_retries: usize,
@@ -28,7 +44,9 @@ pub struct ChunkedUploadOptions {
 impl Default for ChunkedUploadOptions {
     fn default() -> Self {
         Self {
+            first_chunk_size: DEFAULT_FIRST_CHUNK_SIZE,
             chunk_size: DEFAULT_UPLOAD_CHUNK_SIZE,
+            max_in_flight_chunks: DEFAULT_MAX_IN_FLIGHT_CHUNKS,
             max_chunk_retries: 5,
             initial_chunk_backoff: Duration::from_secs(1),
             max_complete_retries: 5,
@@ -87,16 +105,73 @@ struct OffsetMismatchErrorBody {
     expected_offset: Option<u64>,
 }
 
-async fn read_full_or_eof(file: &mut File, buf: &mut [u8]) -> Result<usize, std::io::Error> {
+/// Build the adaptive `(offset, len)` chunk plan:
+/// - Chunk 0 uses `min(first_chunk_size, chunk_size)` (default 512 KiB).
+/// - Remaining chunks use `chunk_size` (default 8 MiB).
+/// - 0-byte artifacts produce a single `(0, 0)` chunk.
+pub fn build_chunk_plan(
+    total_size: u64,
+    first_chunk_size: usize,
+    chunk_size: usize,
+) -> Vec<(u64, usize)> {
+    if total_size == 0 {
+        return vec![(0, 0)];
+    }
+    let steady = chunk_size.max(1);
+    let first = first_chunk_size.min(steady).max(1);
+
+    let mut plan = Vec::new();
+    let first_len = total_size.min(first as u64) as usize;
+    plan.push((0, first_len));
+
+    let mut offset = first_len as u64;
+    while offset < total_size {
+        let len = (total_size - offset).min(steady as u64) as usize;
+        plan.push((offset, len));
+        offset += len as u64;
+    }
+    plan
+}
+
+async fn read_slice_from_file(
+    file_path: &Path,
+    offset: u64,
+    len: usize,
+) -> Result<Bytes, ChunkedUploadError> {
+    if len == 0 {
+        return Ok(Bytes::new());
+    }
+    let mut file = File::open(file_path)
+        .await
+        .map_err(|e| ChunkedUploadError::Fatal {
+            status: None,
+            message: format!("cannot open artifact file {}: {e}", file_path.display()),
+        })?;
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset))
+            .await
+            .map_err(|e| ChunkedUploadError::Fatal {
+                status: None,
+                message: format!("failed seeking artifact to {offset}: {e}"),
+            })?;
+    }
+    let mut buf = vec![0u8; len];
     let mut filled = 0usize;
-    while filled < buf.len() {
-        let n = file.read(&mut buf[filled..]).await?;
+    while filled < len {
+        let n = file
+            .read(&mut buf[filled..])
+            .await
+            .map_err(|e| ChunkedUploadError::Fatal {
+                status: None,
+                message: format!("failed reading artifact at offset {offset}: {e}"),
+            })?;
         if n == 0 {
             break;
         }
         filled += n;
     }
-    Ok(filled)
+    buf.truncate(filled);
+    Ok(Bytes::from(buf))
 }
 
 fn is_non_retryable_status(status: StatusCode) -> bool {
@@ -108,6 +183,195 @@ fn is_non_retryable_status(status: StatusCode) -> bool {
             | StatusCode::PAYLOAD_TOO_LARGE
             | StatusCode::UNPROCESSABLE_ENTITY
     )
+}
+
+#[derive(Clone)]
+struct ChunkSenderContext {
+    http: Client,
+    chunk_url: String,
+    token: Option<String>,
+    clean_key: String,
+    upload_id: String,
+    file_path: PathBuf,
+    size_bytes: u64,
+    sha256: String,
+    content_type: String,
+    ttl_secs: Option<u64>,
+    max_chunk_retries: usize,
+    initial_chunk_backoff: Duration,
+    test_chunk_delay: Option<Duration>,
+}
+
+enum ChunkSendOutcome {
+    Uploaded { written_bytes: u64 },
+    OffsetMismatch { expected_offset: u64 },
+}
+
+async fn send_single_chunk_with_retries(
+    ctx: &ChunkSenderContext,
+    offset: u64,
+    len: usize,
+) -> Result<ChunkSendOutcome, ChunkedUploadError> {
+    let chunk_bytes = read_slice_from_file(&ctx.file_path, offset, len).await?;
+    if let Some(delay) = ctx.test_chunk_delay {
+        tokio::time::sleep(delay).await;
+    }
+
+    let mut chunk_backoff = ctx.initial_chunk_backoff;
+    let mut chunk_attempt = 0usize;
+
+    loop {
+        let mut r = ctx
+            .http
+            .post(&ctx.chunk_url)
+            .timeout(Duration::from_secs(120))
+            .header("content-type", &ctx.content_type)
+            .header("x-upload-id", &ctx.upload_id)
+            .header("x-upload-offset", offset.to_string())
+            .header("x-artifact-size", ctx.size_bytes.to_string())
+            .header("x-artifact-sha256", &ctx.sha256)
+            .body(chunk_bytes.clone());
+        if let Some(tok) = ctx.token.as_deref().filter(|t| !t.is_empty()) {
+            r = r.bearer_auth(tok);
+        }
+        if let Some(ttl) = ctx.ttl_secs {
+            r = r.header("x-artifact-ttl-secs", ttl.to_string());
+        }
+
+        match r.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    let parsed = resp.json::<UploadChunkResponse>().await.map_err(|e| {
+                        ChunkedUploadError::Retryable {
+                            status: Some(status.as_u16()),
+                            message: format!("invalid upload-chunk JSON: {e}"),
+                        }
+                    })?;
+                    return Ok(ChunkSendOutcome::Uploaded {
+                        written_bytes: parsed.written_bytes,
+                    });
+                }
+
+                let body = resp.text().await.unwrap_or_default();
+                let st_u16 = status.as_u16();
+
+                // 404 / 410 -> server restarted or session failed; bail immediately so outer retry re-registers!
+                if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
+                    return Err(ChunkedUploadError::Retryable {
+                        status: Some(st_u16),
+                        message: format!("upload-chunk HTTP {status}: {body}"),
+                    });
+                }
+
+                // 409 Conflict -> report expected_offset so caller can re-sync / degrade to sequential!
+                if status == StatusCode::CONFLICT {
+                    if let Ok(err_body) = serde_json::from_str::<OffsetMismatchErrorBody>(&body) {
+                        if let Some(expected) = err_body.expected_offset {
+                            if expected <= ctx.size_bytes {
+                                return Ok(ChunkSendOutcome::OffsetMismatch {
+                                    expected_offset: expected,
+                                });
+                            }
+                        }
+                    }
+                    return Err(ChunkedUploadError::Retryable {
+                        status: Some(st_u16),
+                        message: format!("upload-chunk HTTP {status}: {body}"),
+                    });
+                }
+
+                // Interrupted chunk stream (`400 upload_interrupted`) is transient and retryable per chunk.
+                let transient_400 =
+                    status == StatusCode::BAD_REQUEST && body.contains("upload_interrupted");
+                if is_non_retryable_status(status) && !transient_400 {
+                    return Err(ChunkedUploadError::Fatal {
+                        status: Some(st_u16),
+                        message: format!("upload-chunk HTTP {status}: {body}"),
+                    });
+                }
+
+                if chunk_attempt >= ctx.max_chunk_retries {
+                    return Err(ChunkedUploadError::Retryable {
+                        status: Some(st_u16),
+                        message: format!(
+                            "upload-chunk failed after {} retries at offset {offset}: HTTP {status}: {body}",
+                            ctx.max_chunk_retries
+                        ),
+                    });
+                }
+                chunk_attempt += 1;
+                warn!(
+                    key = %ctx.clean_key,
+                    offset,
+                    attempt = chunk_attempt,
+                    status = st_u16,
+                    "upload-chunk failed transiently; retrying chunk"
+                );
+            }
+            Err(e) => {
+                if chunk_attempt >= ctx.max_chunk_retries {
+                    return Err(ChunkedUploadError::Retryable {
+                        status: None,
+                        message: format!(
+                            "upload-chunk network error after {} retries at offset {offset}: {e}",
+                            ctx.max_chunk_retries
+                        ),
+                    });
+                }
+                chunk_attempt += 1;
+                warn!(
+                    key = %ctx.clean_key,
+                    offset,
+                    attempt = chunk_attempt,
+                    error = %e,
+                    "upload-chunk network error; retrying chunk"
+                );
+            }
+        }
+
+        tokio::time::sleep(chunk_backoff).await;
+        chunk_backoff = (chunk_backoff * 2).min(Duration::from_secs(30));
+    }
+}
+
+async fn upload_remaining_sequential(
+    ctx: &ChunkSenderContext,
+    start_offset: u64,
+    chunk_size: usize,
+) -> Result<(), ChunkedUploadError> {
+    let steady = chunk_size.max(1);
+    let mut offset = start_offset;
+    let mut resync_count = 0usize;
+    let max_resyncs = ctx.max_chunk_retries.saturating_add(8);
+
+    while offset < ctx.size_bytes {
+        let len = (ctx.size_bytes - offset).min(steady as u64) as usize;
+        match send_single_chunk_with_retries(ctx, offset, len).await? {
+            ChunkSendOutcome::Uploaded { written_bytes } => {
+                offset = written_bytes.max(offset.saturating_add(len as u64));
+            }
+            ChunkSendOutcome::OffsetMismatch { expected_offset } => {
+                if resync_count >= max_resyncs {
+                    return Err(ChunkedUploadError::Retryable {
+                        status: Some(StatusCode::CONFLICT.as_u16()),
+                        message: format!(
+                            "upload-chunk exceeded max offset resyncs ({max_resyncs}) at offset {offset} (expected {expected_offset})"
+                        ),
+                    });
+                }
+                resync_count += 1;
+                warn!(
+                    key = %ctx.clean_key,
+                    got_offset = offset,
+                    expected_offset,
+                    "re-syncing upload chunk offset after 409 offset_mismatch"
+                );
+                offset = expected_offset;
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn send_complete_request(
@@ -198,9 +462,10 @@ async fn send_complete_request(
     })
 }
 
-/// Upload a local file using sequential HTTP chunks (`POST /v1/upload-chunk/{key}`) followed by
-/// `POST /v1/upload-complete/{key}`, with automatic registration, per-chunk exponential backoff
-/// retries, `409 expected_offset` re-sync, and 0-byte file support.
+/// Upload a local file using adaptive HTTP chunks (`512 KiB` first chunk -> `8 MiB` steady-state)
+/// and pipelined concurrent chunk uploads (`max_in_flight_chunks`, default 3) followed by
+/// `POST /v1/upload-complete/{key}`, with automatic `409 expected_offset` degradation to
+/// sequential mode for legacy server compatibility and 0-byte file support.
 pub async fn upload_file_chunked(
     http: &Client,
     req: &ChunkedUploadRequest<'_>,
@@ -270,185 +535,197 @@ pub async fn upload_file_chunked(
         }
     };
 
-    // 2. Stream sequential chunks unless registration indicated artifact is already Ready.
+    // 2. Upload adaptive chunks unless registration indicated artifact is already Ready.
     if !already_ready {
-        let mut file = File::open(req.file_path)
+        // Verify file is readable before starting chunk transfers.
+        File::open(req.file_path)
             .await
             .map_err(|e| ChunkedUploadError::Fatal {
                 status: None,
                 message: format!("cannot open artifact file {}: {e}", req.file_path.display()),
             })?;
 
-        let chunk_size = opts.chunk_size.max(1);
-        let mut buf = vec![0u8; chunk_size];
-        let mut offset: u64 = 0;
-        let mut sent_any = false;
-        let mut resync_count = 0usize;
-        let max_resyncs = opts.max_chunk_retries.saturating_add(8);
-        let chunk_url = format!("{clean_base}/v1/upload-chunk/{clean_key}");
+        let ctx = ChunkSenderContext {
+            http: http.clone(),
+            chunk_url: format!("{clean_base}/v1/upload-chunk/{clean_key}"),
+            token: req.token.map(|t| t.to_string()),
+            clean_key: clean_key.to_string(),
+            upload_id: upload_id.clone(),
+            file_path: req.file_path.to_path_buf(),
+            size_bytes: req.size_bytes,
+            sha256: req.sha256.to_string(),
+            content_type: req.content_type.to_string(),
+            ttl_secs: req.ttl_secs,
+            max_chunk_retries: opts.max_chunk_retries,
+            initial_chunk_backoff: opts.initial_chunk_backoff,
+            test_chunk_delay: opts.test_chunk_delay,
+        };
 
-        loop {
-            let bytes_read = read_full_or_eof(&mut file, &mut buf).await.map_err(|e| {
-                ChunkedUploadError::Fatal {
-                    status: None,
-                    message: format!("failed reading artifact at offset {offset}: {e}"),
-                }
-            })?;
+        let plan = build_chunk_plan(req.size_bytes, opts.first_chunk_size, opts.chunk_size);
+        let (first_offset, first_len) = plan[0];
 
-            if bytes_read == 0 && (sent_any || req.size_bytes > 0) {
-                break;
+        // 2a. Always upload chunk 0 FIRST so `Pending -> Uploading` transitions immediately
+        //     and wakes any stalled downstream readers!
+        let mut confirmed_written = 0u64;
+        let mut degraded_expected: Option<u64> = None;
+
+        match send_single_chunk_with_retries(&ctx, first_offset, first_len).await? {
+            ChunkSendOutcome::Uploaded { written_bytes } => {
+                confirmed_written = written_bytes;
             }
-
-            if let Some(delay) = opts.test_chunk_delay {
-                tokio::time::sleep(delay).await;
+            ChunkSendOutcome::OffsetMismatch { expected_offset } => {
+                warn!(
+                    key = clean_key,
+                    got_offset = first_offset,
+                    expected_offset,
+                    "chunk 0 returned 409 offset_mismatch; continuing sequentially from expected_offset"
+                );
+                degraded_expected = Some(expected_offset);
             }
+        }
 
-            let chunk_bytes = Bytes::copy_from_slice(&buf[..bytes_read]);
-            let mut chunk_backoff = opts.initial_chunk_backoff;
-            let mut chunk_attempt = 0usize;
+        // 2b. Upload remaining chunks either sequentially or pipelined concurrently up to
+        //     `max_in_flight_chunks`.
+        if let Some(expected) = degraded_expected {
+            upload_remaining_sequential(&ctx, expected, opts.chunk_size).await?;
+        } else if plan.len() > 1 {
+            let max_in_flight = opts.max_in_flight_chunks.max(1);
+            if max_in_flight == 1 {
+                upload_remaining_sequential(
+                    &ctx,
+                    confirmed_written.max(first_len as u64),
+                    opts.chunk_size,
+                )
+                .await?;
+            } else {
+                let sem = Arc::new(Semaphore::new(max_in_flight));
+                let mut join_set: JoinSet<Result<ChunkSendOutcome, ChunkedUploadError>> =
+                    JoinSet::new();
+                let mut next_idx = 1usize;
+                let mut first_error: Option<ChunkedUploadError> = None;
 
-            loop {
-                let mut r = http
-                    .post(&chunk_url)
-                    .timeout(Duration::from_secs(120))
-                    .header("content-type", req.content_type)
-                    .header("x-upload-id", &upload_id)
-                    .header("x-upload-offset", offset.to_string())
-                    .header("x-artifact-size", req.size_bytes.to_string())
-                    .header("x-artifact-sha256", req.sha256)
-                    .body(chunk_bytes.clone());
-                if let Some(tok) = req.token.filter(|t| !t.is_empty()) {
-                    r = r.bearer_auth(tok);
-                }
-                if let Some(ttl) = req.ttl_secs {
-                    r = r.header("x-artifact-ttl-secs", ttl.to_string());
-                }
+                while (next_idx < plan.len()
+                    && degraded_expected.is_none()
+                    && first_error.is_none())
+                    || !join_set.is_empty()
+                {
+                    while next_idx < plan.len()
+                        && degraded_expected.is_none()
+                        && first_error.is_none()
+                        && join_set.len() < max_in_flight
+                    {
+                        let permit = sem.clone().acquire_owned().await.map_err(|_| {
+                            ChunkedUploadError::Retryable {
+                                status: None,
+                                message: "chunk upload semaphore closed".to_string(),
+                            }
+                        })?;
+                        let (offset, len) = plan[next_idx];
+                        let task_ctx = ctx.clone();
+                        join_set.spawn(async move {
+                            let _permit = permit;
+                            send_single_chunk_with_retries(&task_ctx, offset, len).await
+                        });
+                        next_idx += 1;
+                    }
 
-                match r.send().await {
-                    Ok(resp) => {
-                        let status = resp.status();
-                        if status.is_success() {
-                            let parsed = resp.json::<UploadChunkResponse>().await.map_err(|e| {
-                                ChunkedUploadError::Retryable {
-                                    status: Some(status.as_u16()),
-                                    message: format!("invalid upload-chunk JSON: {e}"),
-                                }
-                            })?;
-                            offset = parsed.written_bytes;
-                            file.seek(SeekFrom::Start(offset)).await.map_err(|e| {
-                                ChunkedUploadError::Fatal {
-                                    status: None,
-                                    message: format!("failed seeking artifact to {offset}: {e}"),
-                                }
-                            })?;
-                            sent_any = true;
-                            break;
-                        }
-
-                        let body = resp.text().await.unwrap_or_default();
-                        let st_u16 = status.as_u16();
-
-                        // 404 / 410 -> server restarted or session failed; bail immediately so outer retry re-registers!
-                        if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
-                            return Err(ChunkedUploadError::Retryable {
-                                status: Some(st_u16),
-                                message: format!("upload-chunk HTTP {status}: {body}"),
-                            });
-                        }
-
-                        // 409 Conflict -> auto re-sync if server sent `expected_offset`.
-                        if status == StatusCode::CONFLICT {
-                            if let Ok(err_body) =
-                                serde_json::from_str::<OffsetMismatchErrorBody>(&body)
-                            {
-                                if let Some(expected) = err_body.expected_offset {
-                                    if expected <= req.size_bytes && resync_count < max_resyncs {
-                                        resync_count += 1;
-                                        warn!(
-                                            key = clean_key,
-                                            got_offset = offset,
-                                            expected_offset = expected,
-                                            "re-syncing upload chunk offset after 409 offset_mismatch"
-                                        );
-                                        offset = expected;
-                                        file.seek(SeekFrom::Start(offset)).await.map_err(|e| {
-                                            ChunkedUploadError::Fatal {
-                                                status: None,
-                                                message: format!(
-                                                    "failed seeking artifact to expected offset {offset}: {e}"
-                                                ),
-                                            }
-                                        })?;
-                                        sent_any = offset > 0;
-                                        break;
-                                    }
+                    if let Some(joined) = join_set.join_next().await {
+                        match joined {
+                            Ok(Ok(ChunkSendOutcome::Uploaded { written_bytes })) => {
+                                confirmed_written = confirmed_written.max(written_bytes);
+                            }
+                            Ok(Ok(ChunkSendOutcome::OffsetMismatch { expected_offset })) => {
+                                // Stop launching new concurrent chunks and let any already-in-flight
+                                // chunks drain cleanly so we don't abort a partial sequential write
+                                // on a legacy server, then resume sequentially!
+                                degraded_expected = Some(
+                                    degraded_expected
+                                        .map_or(expected_offset, |prev| prev.max(expected_offset)),
+                                );
+                            }
+                            Ok(Err(err)) => {
+                                if first_error.is_none() {
+                                    first_error = Some(err);
+                                    join_set.abort_all();
                                 }
                             }
-                            return Err(ChunkedUploadError::Retryable {
-                                status: Some(st_u16),
-                                message: format!("upload-chunk HTTP {status}: {body}"),
-                            });
+                            Err(join_err) => {
+                                if !join_err.is_cancelled() && first_error.is_none() {
+                                    first_error = Some(ChunkedUploadError::Retryable {
+                                        status: None,
+                                        message: format!("chunk task failed: {join_err}"),
+                                    });
+                                    join_set.abort_all();
+                                }
+                            }
                         }
-
-                        // Interrupted chunk stream (`400 upload_interrupted`) is transient and retryable per chunk.
-                        let transient_400 = status == StatusCode::BAD_REQUEST
-                            && body.contains("upload_interrupted");
-                        if is_non_retryable_status(status) && !transient_400 {
-                            return Err(ChunkedUploadError::Fatal {
-                                status: Some(st_u16),
-                                message: format!("upload-chunk HTTP {status}: {body}"),
-                            });
-                        }
-
-                        if chunk_attempt >= opts.max_chunk_retries {
-                            return Err(ChunkedUploadError::Retryable {
-                                status: Some(st_u16),
-                                message: format!(
-                                    "upload-chunk failed after {} retries at offset {offset}: HTTP {status}: {body}",
-                                    opts.max_chunk_retries
-                                ),
-                            });
-                        }
-                        chunk_attempt += 1;
-                        warn!(
-                            key = clean_key,
-                            offset,
-                            attempt = chunk_attempt,
-                            status = st_u16,
-                            "upload-chunk failed transiently; retrying chunk"
-                        );
-                    }
-                    Err(e) => {
-                        if chunk_attempt >= opts.max_chunk_retries {
-                            return Err(ChunkedUploadError::Retryable {
-                                status: None,
-                                message: format!(
-                                    "upload-chunk network error after {} retries at offset {offset}: {e}",
-                                    opts.max_chunk_retries
-                                ),
-                            });
-                        }
-                        chunk_attempt += 1;
-                        warn!(
-                            key = clean_key,
-                            offset,
-                            attempt = chunk_attempt,
-                            error = %e,
-                            "upload-chunk network error; retrying chunk"
-                        );
                     }
                 }
 
-                tokio::time::sleep(chunk_backoff).await;
-                chunk_backoff = (chunk_backoff * 2).min(Duration::from_secs(30));
-            }
+                if let Some(err) = first_error {
+                    return Err(err);
+                }
 
-            if req.size_bytes == 0 && sent_any {
-                break;
+                if let Some(expected) = degraded_expected {
+                    let resume_offset = confirmed_written.max(expected);
+                    warn!(
+                        key = clean_key,
+                        expected_offset = expected,
+                        confirmed_written,
+                        resume_offset,
+                        "server returned 409 offset_mismatch during pipelined upload; degrading to sequential max_in_flight=1"
+                    );
+                    upload_remaining_sequential(&ctx, resume_offset, opts.chunk_size).await?;
+                }
             }
         }
     }
 
     // 3. Finalize chunked upload (`POST /v1/upload-complete/{key}`, idempotent on `Ready`).
     send_complete_request(http, clean_base, clean_key, Some(&upload_id), req, opts).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_plan_uses_512k_first_chunk_then_8m_chunks() {
+        let total = 20 * 1024 * 1024 + 123;
+        let plan = build_chunk_plan(total, DEFAULT_FIRST_CHUNK_SIZE, DEFAULT_UPLOAD_CHUNK_SIZE);
+        assert_eq!(
+            plan,
+            vec![
+                (0, 512 * 1024),
+                (512 * 1024, 8 * 1024 * 1024),
+                (512 * 1024 + 8 * 1024 * 1024, 8 * 1024 * 1024),
+                (
+                    512 * 1024 + 16 * 1024 * 1024,
+                    total as usize - (512 * 1024 + 16 * 1024 * 1024),
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn chunk_plan_handles_zero_and_small_files() {
+        assert_eq!(
+            build_chunk_plan(0, DEFAULT_FIRST_CHUNK_SIZE, DEFAULT_UPLOAD_CHUNK_SIZE),
+            vec![(0, 0)]
+        );
+        assert_eq!(
+            build_chunk_plan(100_000, DEFAULT_FIRST_CHUNK_SIZE, DEFAULT_UPLOAD_CHUNK_SIZE),
+            vec![(0, 100_000)]
+        );
+        // When chunk_size < first_chunk_size, chunk 0 respects chunk_size.
+        assert_eq!(
+            build_chunk_plan(200 * 1024, DEFAULT_FIRST_CHUNK_SIZE, 64 * 1024),
+            vec![
+                (0, 64 * 1024),
+                (64 * 1024, 64 * 1024),
+                (128 * 1024, 64 * 1024),
+                (192 * 1024, 8 * 1024),
+            ]
+        );
+    }
 }

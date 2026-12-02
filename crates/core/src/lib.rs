@@ -16,15 +16,16 @@ pub use oidc::{
 };
 pub use protocol::{
     validate_artifact_key, validate_sha256_hex, ArtifactPhase, ByteRange, LeaseResponse,
-    RegisterRequest, RegisterResponse, SweepRequest, UploadCompleteResponse,
+    RegisterRequest, RegisterResponse, SweepRequest, UploadChunkResponse, UploadCompleteResponse,
 };
 pub use r2::{
     MultipartUploadInfo, ObjectHead, ObjectListItem, ObjectStore, R2Config, R2ObjectStore,
     StoreError,
 };
 pub use spool::{
-    ArtifactEntry, ArtifactMetricsSnapshot, ArtifactRegistry, RegistryConfig, ResolveOutcome,
-    SpoolByteStream, SpoolError, SpoolLeaseGuard, UploadProgress, UploadSessionGuard,
+    ArtifactEntry, ArtifactMetricsSnapshot, ArtifactRegistry, ChunkUploadParams, ChunkedWriter,
+    RegistryConfig, ResolveOutcome, SpoolByteStream, SpoolError, SpoolLeaseGuard, UploadProgress,
+    UploadSessionGuard,
 };
 pub use telemetry::{
     compute_service_alerts, statvfs_disk_usage, AdminSummaryResponse, CountersSnapshot, DiskUsage,

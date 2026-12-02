@@ -110,6 +110,15 @@ pub struct RegisterResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadChunkResponse {
+    pub key: String,
+    pub upload_id: String,
+    pub written_bytes: u64,
+    #[serde(default)]
+    pub deduplicated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UploadCompleteResponse {
     pub key: String,
     pub upload_id: String,

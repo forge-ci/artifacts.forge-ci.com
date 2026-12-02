@@ -11,9 +11,9 @@ use forge_artifacts_core::{
     AdminSummaryResponse, ArtifactPhase, ArtifactRegistry, AuthConfig, DiskUsage, JanitorConfig,
     JanitorReport, LeaseResponse, MultipartUploadInfo, OidcConfig, OidcExchange,
     OidcExchangeResponse, RegisterRequest, RegisterResponse, RegistryConfig, Role,
-    ScopedTokenConfig, SweepRequest,
+    ScopedTokenConfig, SweepRequest, UploadChunkResponse, UploadCompleteResponse,
 };
-use forge_artifacts_server::{serve_on_listener, AppState};
+use forge_artifacts_server::{serve_on_listener, spawn_background_janitor, AppState};
 use futures::StreamExt;
 use reqwest::{Client, StatusCode};
 use rsa::pkcs1v15::SigningKey;
@@ -1982,6 +1982,580 @@ async fn adv_19_github_oidc_exchange_rs256_and_strict_run_prefix_scoping() {
             .status(),
         StatusCode::UNAUTHORIZED
     );
+}
+
+/// 20. Pre-first-byte stalled downloader streams live across multi-chunk `POST /v1/upload-chunk`
+///     (with delays between chunks) -> idempotent `POST /v1/upload-complete` -> 302 R2 redirect,
+///     plus 0-byte chunked upload and scoped auth enforcement.
+#[tokio::test]
+async fn adv_20_chunked_upload_live_cut_through_and_r2_redirect() {
+    let h = TestHarness::start(|_, _| {}).await;
+    let payload = deterministic_payload(256 * 1024);
+    let expected_sha = sha256_hex(&payload);
+    let key = "soldr/2020/1/windows-x64.tar";
+
+    // 1. Register artifact (Pending, 0 bytes written).
+    let reg: RegisterResponse = h
+        .http
+        .post(h.url("/v1/artifacts/register"))
+        .json(&RegisterRequest {
+            key: key.into(),
+            expected_size: Some(payload.len() as u64),
+            expected_sha256: Some(expected_sha.clone()),
+            ttl_secs: Some(600),
+            content_type: Some("application/x-tar".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reg.state, ArtifactPhase::Pending);
+
+    // 2. Downloader acquires lease & attaches BEFORE byte 0 is ever written!
+    let lease: LeaseResponse = h
+        .http
+        .post(h.url(&format!("/v1/lease/{key}")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let stream_url = match lease {
+        LeaseResponse::StreamLease {
+            stream_url, state, ..
+        } => {
+            assert_eq!(state, ArtifactPhase::Pending);
+            h.url(&stream_url)
+        }
+        other => panic!("expected StreamLease, got {other:?}"),
+    };
+
+    let dl_client = h.http.clone();
+    let dl_task = tokio::spawn(async move {
+        let resp = dl_client.get(&stream_url).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("x-artifact-mode").unwrap(),
+            "stream-spool"
+        );
+        resp.bytes().await.unwrap()
+    });
+
+    // Give downloader time to attach and stall before chunk 0 arrives.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 3. Upload 4 sequential 64 KiB chunks with delays between them (mix header and query params).
+    let mut offset = 0u64;
+    for (idx, chunk) in payload.chunks(64 * 1024).enumerate() {
+        let resp = if idx == 1 {
+            // Exercise query parameter form (?upload_id=...&offset=...).
+            h.http
+                .post(h.url(&format!(
+                    "/v1/upload-chunk/{key}?upload_id={}&offset={offset}",
+                    reg.upload_id
+                )))
+                .header("content-type", "application/x-tar")
+                .body(chunk.to_vec())
+                .send()
+                .await
+                .unwrap()
+        } else {
+            h.http
+                .post(h.url(&format!("/v1/upload-chunk/{key}")))
+                .header("x-upload-id", &reg.upload_id)
+                .header("x-upload-offset", offset.to_string())
+                .header("x-artifact-size", payload.len().to_string())
+                .header("x-artifact-sha256", &expected_sha)
+                .header("content-type", "application/x-tar")
+                .body(chunk.to_vec())
+                .send()
+                .await
+                .unwrap()
+        };
+        assert_eq!(resp.status(), StatusCode::OK);
+        let parsed: UploadChunkResponse = resp.json().await.unwrap();
+        offset += chunk.len() as u64;
+        assert_eq!(parsed.key, key);
+        assert_eq!(parsed.upload_id, reg.upload_id);
+        assert_eq!(parsed.written_bytes, offset);
+        assert!(!parsed.deduplicated);
+        tokio::time::sleep(Duration::from_millis(35)).await;
+    }
+
+    // 4. Finalize via POST /v1/upload-complete/{key}.
+    let comp_resp = h
+        .http
+        .post(h.url(&format!("/v1/upload-complete/{key}")))
+        .header("x-upload-id", &reg.upload_id)
+        .header("x-artifact-sha256", &expected_sha)
+        .header("x-artifact-size", payload.len().to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(comp_resp.status(), StatusCode::OK);
+    let comp: UploadCompleteResponse = comp_resp.json().await.unwrap();
+    assert_eq!(comp.key, key);
+    assert_eq!(comp.upload_id, reg.upload_id);
+    assert_eq!(comp.state, ArtifactPhase::Ready);
+    assert_eq!(comp.size_bytes, payload.len() as u64);
+    assert_eq!(comp.sha256, expected_sha);
+
+    // 5. Idempotent second POST /v1/upload-complete returns 200 OK with identical metadata.
+    let comp2_resp = h
+        .http
+        .post(h.url(&format!(
+            "/v1/upload-complete/{key}?upload_id={}",
+            reg.upload_id
+        )))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(comp2_resp.status(), StatusCode::OK);
+    let comp2: UploadCompleteResponse = comp2_resp.json().await.unwrap();
+    assert_eq!(comp2.sha256, expected_sha);
+    assert_eq!(comp2.size_bytes, payload.len() as u64);
+
+    // 6. Verify stalled downloader received byte-exact payload and stalled across chunks.
+    let got = tokio::time::timeout(Duration::from_secs(5), dl_task)
+        .await
+        .expect("stalled downloader timed out")
+        .unwrap();
+    assert_eq!(got.len(), payload.len());
+    assert_eq!(sha256_hex(&got), expected_sha);
+
+    let m = h.state.registry.metrics_snapshot();
+    assert_eq!(
+        m.uploads_started, 1,
+        "uploads_started must increment exactly once"
+    );
+    assert!(m.reader_stall_waits > 0, "expected reader_stall_waits > 0");
+    assert_eq!(m.active_stream_leases, 0);
+
+    for _ in 0..20 {
+        if h.spool_file_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(h.spool_file_count(), 0);
+
+    // 7. Subsequent downloader receives 302 R2 redirect!
+    let r2_resp = h
+        .http
+        .get(h.url(&format!("/v1/artifacts/{key}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2_resp.status(), StatusCode::FOUND);
+    assert_eq!(
+        r2_resp.headers().get("x-artifact-mode").unwrap(),
+        "r2-redirect"
+    );
+    let loc = r2_resp.headers().get("location").unwrap().to_str().unwrap();
+    assert!(loc.contains("r2.test.local/forge-ci-artifacts/soldr/2020/1/windows-x64.tar"));
+
+    // 8. Zero-byte chunked upload works cleanly too (0-byte chunk at offset 0 + upload-complete).
+    let empty_key = "soldr/2020/1/empty.bin";
+    let empty_sha = sha256_hex(&[]);
+    let empty_reg: RegisterResponse = h
+        .http
+        .post(h.url("/v1/artifacts/register"))
+        .json(&RegisterRequest {
+            key: empty_key.into(),
+            expected_size: Some(0),
+            expected_sha256: Some(empty_sha.clone()),
+            ttl_secs: Some(600),
+            content_type: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let empty_chunk: UploadChunkResponse = h
+        .http
+        .post(h.url(&format!("/v1/upload-chunk/{empty_key}")))
+        .header("x-upload-id", &empty_reg.upload_id)
+        .header("x-upload-offset", "0")
+        .body(Vec::<u8>::new())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(empty_chunk.written_bytes, 0);
+    assert!(!empty_chunk.deduplicated);
+    let empty_done: UploadCompleteResponse = h
+        .http
+        .post(h.url(&format!("/v1/upload-complete/{empty_key}")))
+        .header("x-upload-id", &empty_reg.upload_id)
+        .header("x-artifact-sha256", &empty_sha)
+        .header("x-artifact-size", "0")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(empty_done.size_bytes, 0);
+    assert_eq!(empty_done.sha256, empty_sha);
+    assert_eq!(h.store.get_bytes(empty_key).unwrap(), Vec::<u8>::new());
+}
+
+/// 21. Duplicate chunk retry idempotency (`offset < written_bytes`), gap rejection (`409` with
+///     `expected_offset`), partial unaligned overlap rejection (`409`), and oversize `413` cleanup.
+#[tokio::test]
+async fn adv_21_chunked_upload_dedup_retry_and_offset_mismatch_409() {
+    let h = TestHarness::start(|rcfg, _| {
+        rcfg.max_artifact_bytes = 256 * 1024;
+    })
+    .await;
+    let payload = deterministic_payload(192 * 1024);
+    let expected_sha = sha256_hex(&payload);
+    let key = "soldr/2021/1/retry-dedup.tar";
+
+    let reg: RegisterResponse = h
+        .http
+        .post(h.url("/v1/artifacts/register"))
+        .json(&RegisterRequest {
+            key: key.into(),
+            expected_size: Some(payload.len() as u64),
+            expected_sha256: Some(expected_sha.clone()),
+            ttl_secs: Some(600),
+            content_type: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let chunk0 = &payload[0..64 * 1024];
+    let chunk1 = &payload[64 * 1024..128 * 1024];
+    let chunk2 = &payload[128 * 1024..192 * 1024];
+
+    // Upload chunk 0 and chunk 1.
+    let r0: UploadChunkResponse = h
+        .http
+        .post(h.url(&format!("/v1/upload-chunk/{key}")))
+        .header("x-upload-id", &reg.upload_id)
+        .header("x-upload-offset", "0")
+        .body(chunk0.to_vec())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r0.written_bytes, 64 * 1024);
+    assert!(!r0.deduplicated);
+
+    let r1: UploadChunkResponse = h
+        .http
+        .post(h.url(&format!("/v1/upload-chunk/{key}")))
+        .header("x-upload-id", &reg.upload_id)
+        .header("x-upload-offset", (64 * 1024).to_string())
+        .body(chunk1.to_vec())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r1.written_bytes, 128 * 1024);
+    assert!(!r1.deduplicated);
+
+    // Duplicate retry of chunk 0 and chunk 1 -> 200 OK with deduplicated == true, no bytes appended!
+    for (dup_off, dup_bytes) in [(0u64, chunk0), (64 * 1024, chunk1)] {
+        let dup_resp = h
+            .http
+            .post(h.url(&format!("/v1/upload-chunk/{key}")))
+            .header("x-upload-id", &reg.upload_id)
+            .header("x-upload-offset", dup_off.to_string())
+            .body(dup_bytes.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup_resp.status(), StatusCode::OK);
+        let parsed: UploadChunkResponse = dup_resp.json().await.unwrap();
+        assert!(parsed.deduplicated, "retry must report deduplicated=true");
+        assert_eq!(parsed.written_bytes, 128 * 1024);
+    }
+
+    // Gap (offset > written_bytes) -> 409 Conflict with expected_offset == 128 KiB.
+    let gap_resp = h
+        .http
+        .post(h.url(&format!("/v1/upload-chunk/{key}")))
+        .header("x-upload-id", &reg.upload_id)
+        .header("x-upload-offset", (192 * 1024).to_string())
+        .body(chunk2.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gap_resp.status(), StatusCode::CONFLICT);
+    let gap_json: serde_json::Value = gap_resp.json().await.unwrap();
+    assert_eq!(gap_json["code"], "offset_mismatch");
+    assert_eq!(gap_json["expected_offset"], 128 * 1024);
+
+    // Partial unaligned overlap (offset=96 KiB, len=64 KiB -> ends at 160 KiB > 128 KiB) -> 409!
+    let overlap_resp = h
+        .http
+        .post(h.url(&format!("/v1/upload-chunk/{key}")))
+        .header("x-upload-id", &reg.upload_id)
+        .header("x-upload-offset", (96 * 1024).to_string())
+        .body(vec![0u8; 64 * 1024])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(overlap_resp.status(), StatusCode::CONFLICT);
+    let overlap_json: serde_json::Value = overlap_resp.json().await.unwrap();
+    assert_eq!(overlap_json["code"], "offset_mismatch");
+    assert_eq!(overlap_json["expected_offset"], 128 * 1024);
+
+    // Now upload final chunk 2 at exact expected offset -> complete -> verify exact R2 payload!
+    let r2: UploadChunkResponse = h
+        .http
+        .post(h.url(&format!("/v1/upload-chunk/{key}")))
+        .header("x-upload-id", &reg.upload_id)
+        .header("x-upload-offset", (128 * 1024).to_string())
+        .body(chunk2.to_vec())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r2.written_bytes, 192 * 1024);
+    assert!(!r2.deduplicated);
+
+    let comp: UploadCompleteResponse = h
+        .http
+        .post(h.url(&format!("/v1/upload-complete/{key}")))
+        .header("x-upload-id", &reg.upload_id)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(comp.sha256, expected_sha);
+    assert_eq!(h.store.get_bytes(key).unwrap(), payload);
+
+    // Oversize chunked upload exceeding max_artifact_bytes (256 KiB) -> 413 + fail + unlink spool.
+    let big_key = "soldr/2021/1/too-big.bin";
+    let r_big0 = h
+        .http
+        .post(h.url(&format!("/v1/upload-chunk/{big_key}")))
+        .header("x-upload-offset", "0")
+        .body(vec![0xAAu8; 200 * 1024])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_big0.status(), StatusCode::OK);
+    let big_uid = r_big0
+        .json::<UploadChunkResponse>()
+        .await
+        .unwrap()
+        .upload_id;
+
+    let r_big1 = h
+        .http
+        .post(h.url(&format!("/v1/upload-chunk/{big_key}")))
+        .header("x-upload-id", &big_uid)
+        .header("x-upload-offset", (200 * 1024).to_string())
+        .body(vec![0xBBu8; 100 * 1024])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_big1.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    for _ in 0..20 {
+        if h.spool_file_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(h.spool_file_count(), 0);
+}
+
+/// 22. SHA-256 mismatch on `POST /v1/upload-complete` (`422`) fails entry, wakes stalled readers
+///     with an error, never commits to R2, and unlinks spool.
+#[tokio::test]
+async fn adv_22_chunked_upload_complete_sha256_mismatch_fails_stalled_readers() {
+    let h = TestHarness::start(|_, _| {}).await;
+    let payload = deterministic_payload(128 * 1024);
+    let wrong_sha = "0".repeat(64);
+    let key = "soldr/2022/1/corrupt-chunked.tar";
+
+    let reg: RegisterResponse = h
+        .http
+        .post(h.url("/v1/artifacts/register"))
+        .json(&RegisterRequest {
+            key: key.into(),
+            // Unknown Content-Length forces HTTP/1.1 chunked streaming so readers must wait
+            // for `/v1/upload-complete` SHA-256 verification before seeing EOF.
+            expected_size: None,
+            expected_sha256: Some(wrong_sha.clone()),
+            ttl_secs: Some(600),
+            content_type: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Upload chunk 0, then attach downloader so it reads chunk 0 and stalls for chunk 1 + complete.
+    let r0 = h
+        .http
+        .post(h.url(&format!("/v1/upload-chunk/{key}")))
+        .header("x-upload-id", &reg.upload_id)
+        .header("x-upload-offset", "0")
+        .body(payload[..64 * 1024].to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r0.status(), StatusCode::OK);
+
+    let dl_client = h.http.clone();
+    let dl_url = h.url(&format!("/v1/artifacts/{key}"));
+    let dl_task = tokio::spawn(async move {
+        let resp = dl_client.get(&dl_url).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        resp.bytes().await
+    });
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Upload chunk 1.
+    let r1 = h
+        .http
+        .post(h.url(&format!("/v1/upload-chunk/{key}")))
+        .header("x-upload-id", &reg.upload_id)
+        .header("x-upload-offset", (64 * 1024).to_string())
+        .body(payload[64 * 1024..].to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+
+    // Finalize -> 422 Unprocessable Entity due to SHA-256 mismatch!
+    let comp_resp = h
+        .http
+        .post(h.url(&format!("/v1/upload-complete/{key}")))
+        .header("x-upload-id", &reg.upload_id)
+        .header("x-artifact-sha256", &wrong_sha)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(comp_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Stalled downloader MUST wake immediately with an error (never silent EOF!).
+    let dl_res = tokio::time::timeout(Duration::from_secs(5), dl_task)
+        .await
+        .expect("stalled downloader hung after 422 complete!")
+        .unwrap();
+    assert!(
+        dl_res.is_err(),
+        "stalled downloader MUST fail when upload-complete fails SHA-256 check"
+    );
+
+    assert!(h.store.is_empty());
+    for _ in 0..20 {
+        if h.spool_file_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(h.spool_file_count(), 0);
+}
+
+/// 23. Abandoned chunked upload (chunk 0 sent, uploader disappears) is reaped by dead-man
+///     `upload_stall_timeout`, waking stalled readers with an error and cleaning up spool.
+#[tokio::test]
+async fn adv_23_abandoned_chunked_upload_reaped_by_stall_timeout_wakes_readers() {
+    let h = TestHarness::start(|rcfg, jcfg| {
+        rcfg.upload_stall_timeout = Duration::from_millis(200);
+        jcfg.spool_interval = Duration::from_millis(50);
+    })
+    .await;
+    let _janitor = spawn_background_janitor(h.state.clone());
+
+    let key = "soldr/2023/1/abandoned-chunked.tar";
+    let reg: RegisterResponse = h
+        .http
+        .post(h.url("/v1/artifacts/register"))
+        .json(&RegisterRequest {
+            key: key.into(),
+            expected_size: Some(256 * 1024),
+            expected_sha256: None,
+            ttl_secs: Some(600),
+            content_type: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Upload only chunk 0 (32 KiB) and then vanish!
+    let r0 = h
+        .http
+        .post(h.url(&format!("/v1/upload-chunk/{key}")))
+        .header("x-upload-id", &reg.upload_id)
+        .header("x-upload-offset", "0")
+        .body(vec![0x55u8; 32 * 1024])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r0.status(), StatusCode::OK);
+
+    // Downloader attaches, reads chunk 0, and stalls waiting for the rest of the 256 KiB.
+    let dl_client = h.http.clone();
+    let dl_url = h.url(&format!("/v1/artifacts/{key}"));
+    let dl_task = tokio::spawn(async move {
+        let resp = dl_client.get(&dl_url).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        resp.bytes().await
+    });
+
+    // Dead-man janitor must reap the stalled upload and wake the downloader with an error!
+    let dl_res = tokio::time::timeout(Duration::from_secs(3), dl_task)
+        .await
+        .expect("stalled downloader stayed hung after chunked upload_stall_timeout!")
+        .unwrap();
+    assert!(
+        dl_res.is_err(),
+        "downloader must observe stream error when abandoned chunked upload is reaped"
+    );
+
+    // Subsequent chunk from the dead uploader gets 410 Gone so clients know to re-register.
+    let late_chunk = h
+        .http
+        .post(h.url(&format!("/v1/upload-chunk/{key}")))
+        .header("x-upload-id", &reg.upload_id)
+        .header("x-upload-offset", (32 * 1024).to_string())
+        .body(vec![0x66u8; 32 * 1024])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(late_chunk.status(), StatusCode::GONE);
+
+    assert!(h.store.is_empty());
+    for _ in 0..20 {
+        if h.spool_file_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(h.spool_file_count(), 0);
 }
 
 fn tokio_stream_from_mpsc(

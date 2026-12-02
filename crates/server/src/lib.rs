@@ -19,9 +19,9 @@ use tracing::{error, info, warn};
 
 use forge_artifacts_core::{
     compute_service_alerts, run_janitor_sweep, validate_artifact_key, AdminSummaryResponse,
-    ArtifactPhase, ArtifactRegistry, AuthConfig, AuthPrincipal, ByteRange, JanitorConfig,
-    OidcError, RegisterRequest, RegisterResponse, ResolveOutcome, Role, SpoolByteStream,
-    SpoolError, SweepRequest, UploadCompleteResponse,
+    ArtifactPhase, ArtifactRegistry, AuthConfig, AuthPrincipal, ByteRange, ChunkUploadParams,
+    JanitorConfig, OidcError, RegisterRequest, RegisterResponse, ResolveOutcome, Role,
+    SpoolByteStream, SpoolError, SweepRequest, UploadCompleteResponse,
 };
 
 #[derive(Clone)]
@@ -53,6 +53,17 @@ fn spool_err_to_response(err: SpoolError) -> Response {
         SpoolError::BadRequest(m) => error_response(StatusCode::BAD_REQUEST, "bad_request", m),
         SpoolError::NotFound(m) => error_response(StatusCode::NOT_FOUND, "not_found", m),
         SpoolError::Conflict(m) => error_response(StatusCode::CONFLICT, "conflict", m),
+        SpoolError::OffsetMismatch {
+            expected_offset, ..
+        } => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "offset mismatch",
+                "code": "offset_mismatch",
+                "expected_offset": expected_offset,
+            })),
+        )
+            .into_response(),
         SpoolError::UploadFailed(m) => error_response(StatusCode::GONE, "upload_failed", m),
         SpoolError::PayloadTooLarge { max_bytes } => error_response(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -74,6 +85,9 @@ fn spool_err_to_response(err: SpoolError) -> Response {
             "upload_stalled",
             "upload stalled past configured timeout",
         ),
+        SpoolError::StreamInterrupted(m) => {
+            error_response(StatusCode::BAD_REQUEST, "upload_interrupted", m)
+        }
         SpoolError::RangeNotSatisfiable(m) => error_response(
             StatusCode::RANGE_NOT_SATISFIABLE,
             "range_not_satisfiable",
@@ -166,6 +180,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/auth/oidc", post(handle_oidc_exchange))
         .route("/v1/artifacts/register", post(handle_register))
         .route("/v1/upload/{*key}", put(handle_upload))
+        .route("/v1/upload-chunk/{*key}", post(handle_upload_chunk))
+        .route("/v1/upload-complete/{*key}", post(handle_upload_complete))
         .route("/v1/lease/{*key}", post(handle_lease))
         .route("/v1/stream/{*key}", get(handle_download))
         .route("/v1/artifacts/{*key}", get(handle_download))
@@ -734,6 +750,182 @@ async fn handle_upload(
             })
             .into_response()
         }
+        Err(e) => spool_err_to_response(e),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct UploadChunkQuery {
+    #[serde(default)]
+    upload_id: Option<String>,
+    #[serde(default)]
+    offset: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct UploadCompleteQuery {
+    #[serde(default)]
+    upload_id: Option<String>,
+}
+
+fn parse_optional_u64_header(headers: &HeaderMap, name: &str) -> Result<Option<u64>, Response> {
+    let Some(val) = headers.get(name) else {
+        return Ok(None);
+    };
+    let s = val.to_str().map(str::trim).map_err(|_| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            format!("invalid UTF-8 in header '{name}'"),
+        )
+    })?;
+    if s.is_empty() {
+        return Ok(None);
+    }
+    s.parse::<u64>().map(Some).map_err(|_| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            format!("invalid integer in header '{name}': '{s}'"),
+        )
+    })
+}
+
+async fn handle_upload_chunk(
+    State(state): State<AppState>,
+    Path(raw_key): Path<String>,
+    Query(query): Query<UploadChunkQuery>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    if let Err(resp) = require_key_access(&state.auth, &headers, Role::Upload, &raw_key) {
+        return resp;
+    }
+
+    let upload_id_hdr = headers
+        .get("x-upload-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            query
+                .upload_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+
+    let offset_hdr = match parse_optional_u64_header(&headers, "x-upload-offset") {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let Some(offset) = offset_hdr.or(query.offset) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "missing X-Upload-Offset header or offset query parameter",
+        );
+    };
+
+    let expected_size = match parse_optional_u64_header(&headers, "x-artifact-size") {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let ttl_secs = match parse_optional_u64_header(&headers, "x-artifact-ttl-secs") {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let expected_sha = headers
+        .get("x-artifact-sha256")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    let frame_stream = Box::pin(futures::stream::unfold(body, |mut b| async move {
+        loop {
+            match b.frame().await {
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        return Some((Ok::<Bytes, String>(data), b));
+                    }
+                    // Ignore HTTP trailers frames.
+                }
+                Some(Err(err)) => {
+                    return Some((Err(err.to_string()), b));
+                }
+                None => return None,
+            }
+        }
+    }));
+
+    let params = ChunkUploadParams {
+        raw_key: &raw_key,
+        upload_id: upload_id_hdr,
+        offset,
+        expected_size,
+        expected_sha256: expected_sha,
+        ttl_secs,
+        content_type,
+    };
+
+    match state
+        .registry
+        .upload_chunk_stream(
+            params,
+            frame_stream,
+            state.registry.config.upload_stall_timeout,
+        )
+        .await
+    {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => spool_err_to_response(e),
+    }
+}
+
+async fn handle_upload_complete(
+    State(state): State<AppState>,
+    Path(raw_key): Path<String>,
+    Query(query): Query<UploadCompleteQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_key_access(&state.auth, &headers, Role::Upload, &raw_key) {
+        return resp;
+    }
+
+    let upload_id_hdr = headers
+        .get("x-upload-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            query
+                .upload_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let expected_size = match parse_optional_u64_header(&headers, "x-artifact-size") {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let expected_sha = headers
+        .get("x-artifact-sha256")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match state
+        .registry
+        .complete_chunked_upload(&raw_key, upload_id_hdr, expected_size, expected_sha)
+        .await
+    {
+        Ok(resp) => Json(resp).into_response(),
         Err(e) => spool_err_to_response(e),
     }
 }

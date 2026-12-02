@@ -5,8 +5,9 @@ use axum::extract::Path as AxumPath;
 use axum::routing::get;
 use axum::{http::StatusCode, Router};
 use forge_artifact::{
-    build_daemon_router, extract_tar_atomic, pack_paths_to_tar, ArtifactClient, DaemonConfig,
-    DaemonState, FetchOptions, HandoffOutcome, JobStatus,
+    build_daemon_router, extract_tar_atomic, pack_paths_to_tar, ArtifactClient,
+    ChunkedUploadOptions, DaemonConfig, DaemonState, FetchOptions, HandoffOutcome, JobStatus,
+    DEFAULT_UPLOAD_CHUNK_SIZE,
 };
 use forge_artifacts_core::memory_store::InMemoryObjectStore;
 use forge_artifacts_core::{ArtifactRegistry, AuthConfig, JanitorConfig, RegistryConfig};
@@ -78,6 +79,7 @@ async fn daemon_01_instant_handoff_overlaps_slow_upload_and_live_fetch() {
 
     // Start per-runner daemon with 25ms per-chunk delay simulating a slow Dell WAN uplink!
     let mut dcfg = DaemonConfig::new(&srv_url, "up-secret", tmp.path().join("daemon-spool"));
+    dcfg.upload_chunk_size = 64 * 1024;
     dcfg.test_chunk_delay = Some(Duration::from_millis(25));
     let dstate = DaemonState::new(dcfg).await.unwrap();
     let d_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -384,6 +386,7 @@ async fn daemon_04_streaming_http_handoff_to_live_fetch() {
     // Daemon with `allow_path_handoff = false` (matches non-loopback `docker0` bind!).
     let mut dcfg = DaemonConfig::new(&srv_url, "up-secret", tmp.path().join("daemon-spool"));
     dcfg.allow_path_handoff = false;
+    dcfg.upload_chunk_size = 64 * 1024;
     dcfg.test_chunk_delay = Some(Duration::from_millis(20));
     let dstate = DaemonState::new(dcfg).await.unwrap();
     let d_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -543,4 +546,266 @@ async fn daemon_06_path_handoff_rejected_when_disabled() {
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     assert!(dstate_check.jobs.read().await.is_empty());
     assert_eq!(std::fs::read_dir(&spool_dir).unwrap().count(), 0);
+}
+
+/// 7. Daemon end-to-end multi-chunk upload of a >8 MiB payload using the real default 4 MiB
+///    chunk size (`POST /v1/upload-chunk` x3 + `POST /v1/upload-complete`) with live cut-through fetch!
+#[tokio::test]
+async fn daemon_07_multi_chunk_9mib_default_4mib_chunks_with_live_cut_through_fetch() {
+    let tmp = TempDir::new().unwrap();
+    let r2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let r2_addr = r2_listener.local_addr().unwrap();
+    let live_store = Arc::new(InMemoryObjectStore::new(format!(
+        "http://{r2_addr}/forge-ci-artifacts"
+    )));
+    let r2_store_ref = live_store.clone();
+    tokio::spawn(async move {
+        let r = Router::new().route(
+            "/forge-ci-artifacts/{*key}",
+            get(move |AxumPath(k): AxumPath<String>| {
+                let s = r2_store_ref.clone();
+                async move {
+                    match s.get_bytes(&k) {
+                        Some(b) => (StatusCode::OK, b),
+                        None => (StatusCode::NOT_FOUND, Vec::new()),
+                    }
+                }
+            }),
+        );
+        let _ = axum::serve(r2_listener, r).await;
+    });
+
+    let registry = Arc::new(
+        ArtifactRegistry::new(
+            RegistryConfig {
+                spool_dir: tmp.path().join("server-spool"),
+                ..Default::default()
+            },
+            live_store.clone(),
+        )
+        .await
+        .unwrap(),
+    );
+    let registry_check = registry.clone();
+    let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = srv_listener.local_addr().unwrap();
+    let srv_url = format!("http://{srv_addr}");
+    tokio::spawn(async move {
+        let _ = serve_on_listener(
+            srv_listener,
+            AppState {
+                registry,
+                auth: Arc::new(AuthConfig::from_raw_tokens(
+                    vec!["up-secret".into()],
+                    vec!["dl-secret".into()],
+                    vec![],
+                )),
+                janitor: JanitorConfig::default(),
+            },
+        )
+        .await;
+    });
+
+    // Keep default 4 MiB chunk size (`DEFAULT_UPLOAD_CHUNK_SIZE`) with 60ms delay per chunk.
+    let mut dcfg = DaemonConfig::new(&srv_url, "up-secret", tmp.path().join("daemon-spool"));
+    assert_eq!(dcfg.upload_chunk_size, DEFAULT_UPLOAD_CHUNK_SIZE);
+    assert_eq!(dcfg.upload_chunk_size, 4 * 1024 * 1024);
+    dcfg.test_chunk_delay = Some(Duration::from_millis(60));
+    dcfg.allow_path_handoff = false;
+    let dstate = DaemonState::new(dcfg).await.unwrap();
+    let dstate_check = dstate.clone();
+    let d_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let d_addr = d_listener.local_addr().unwrap();
+    let daemon_url = format!("http://{d_addr}");
+    tokio::spawn(async move {
+        let _ = axum::serve(d_listener, build_daemon_router(dstate)).await;
+    });
+
+    // 9 MiB + 12345 bytes -> 3 sequential chunks (4 MiB + 4 MiB + ~1 MiB).
+    let payload_len = 9 * 1024 * 1024 + 12_345;
+    let mut payload = Vec::with_capacity(payload_len);
+    let mut state: u64 = 0xD1B5_4A32_D192_ED03;
+    for _ in 0..payload_len {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        payload.push((state >> 56) as u8);
+    }
+    let expected_sha = hex::encode(Sha256::digest(&payload));
+
+    let src_file = tmp.path().join("large-artifact.tar");
+    std::fs::write(&src_file, &payload).unwrap();
+
+    let key = "soldr/7007/1/windows-x64-gnu.tar";
+    let up_client = ArtifactClient::new(&srv_url, Some("up-secret".into())).unwrap();
+
+    let outcome = up_client
+        .handoff(Some(&daemon_url), key, &src_file, Some(1800), true, false)
+        .await
+        .unwrap();
+    let job_id = match outcome {
+        HandoffOutcome::Daemon(r) => {
+            assert!(r.registered);
+            assert_eq!(r.size_bytes, payload_len as u64);
+            assert_eq!(r.sha256, expected_sha);
+            r.job_id
+        }
+        other => panic!("expected Daemon handoff, got {other:?}"),
+    };
+
+    // Immediately join live cut-through fetch while daemon streams the three 4 MiB chunks!
+    let dl_client = ArtifactClient::new(&srv_url, Some("dl-secret".into())).unwrap();
+    let out_live = tmp.path().join("fetched-live.tar");
+    let res_live = dl_client
+        .fetch(
+            key,
+            &out_live,
+            FetchOptions {
+                expected_sha256: Some(expected_sha.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_live.mode, "stream_lease");
+    assert_eq!(res_live.size_bytes, payload_len as u64);
+    assert_eq!(res_live.sha256, expected_sha);
+    assert_eq!(std::fs::read(&out_live).unwrap(), payload);
+
+    // Wait for daemon job to reach Completed and clean up local spool.
+    for _ in 0..80 {
+        if dstate_check
+            .jobs
+            .read()
+            .await
+            .get(&job_id)
+            .map(|j| j.status)
+            == Some(JobStatus::Completed)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        dstate_check.jobs.read().await.get(&job_id).unwrap().status,
+        JobStatus::Completed
+    );
+    assert_eq!(
+        std::fs::read_dir(tmp.path().join("daemon-spool"))
+            .unwrap()
+            .count(),
+        0
+    );
+    let m = registry_check.metrics_snapshot();
+    assert_eq!(m.uploads_started, 1);
+    assert!(m.reader_stall_waits > 0);
+
+    // Subsequent fetch hits presigned R2 redirect directly!
+    let out_r2 = tmp.path().join("fetched-r2.tar");
+    let res_r2 = dl_client
+        .fetch(key, &out_r2, FetchOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(res_r2.mode, "r2_direct");
+    assert_eq!(res_r2.sha256, expected_sha);
+    assert_eq!(std::fs::read(&out_r2).unwrap(), payload);
+}
+
+/// 8. Direct `ArtifactClient::upload_file_direct` uses chunked upload for both multi-chunk
+///    and 0-byte files cleanly.
+#[tokio::test]
+async fn daemon_08_direct_chunked_upload_multi_chunk_and_zero_byte() {
+    let tmp = TempDir::new().unwrap();
+    let r2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let r2_addr = r2_listener.local_addr().unwrap();
+    let live_store = Arc::new(InMemoryObjectStore::new(format!(
+        "http://{r2_addr}/forge-ci-artifacts"
+    )));
+    let r2_store_ref = live_store.clone();
+    tokio::spawn(async move {
+        let r = Router::new().route(
+            "/forge-ci-artifacts/{*key}",
+            get(move |AxumPath(k): AxumPath<String>| {
+                let s = r2_store_ref.clone();
+                async move {
+                    match s.get_bytes(&k) {
+                        Some(b) => (StatusCode::OK, b),
+                        None => (StatusCode::NOT_FOUND, Vec::new()),
+                    }
+                }
+            }),
+        );
+        let _ = axum::serve(r2_listener, r).await;
+    });
+
+    let registry = Arc::new(
+        ArtifactRegistry::new(
+            RegistryConfig {
+                spool_dir: tmp.path().join("server-spool"),
+                ..Default::default()
+            },
+            live_store.clone(),
+        )
+        .await
+        .unwrap(),
+    );
+    let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = srv_listener.local_addr().unwrap();
+    let srv_url = format!("http://{srv_addr}");
+    tokio::spawn(async move {
+        let _ = serve_on_listener(
+            srv_listener,
+            AppState {
+                registry,
+                auth: Arc::new(AuthConfig::from_raw_tokens(
+                    vec!["up-secret".into()],
+                    vec!["dl-secret".into()],
+                    vec![],
+                )),
+                janitor: JanitorConfig::default(),
+            },
+        )
+        .await;
+    });
+
+    let client = ArtifactClient::new(&srv_url, Some("up-secret".into()))
+        .unwrap()
+        .with_chunk_upload_options(ChunkedUploadOptions {
+            chunk_size: 64 * 1024,
+            initial_chunk_backoff: Duration::from_millis(25),
+            ..Default::default()
+        });
+
+    // Multi-chunk direct upload (200 KiB -> 4 chunks of 64/64/64/8 KiB).
+    let data = vec![0x3Cu8; 200 * 1024];
+    let data_sha = hex::encode(Sha256::digest(&data));
+    let data_file = tmp.path().join("direct-multi.bin");
+    std::fs::write(&data_file, &data).unwrap();
+    let res = client
+        .upload_file_direct("soldr/8008/1/direct-multi.bin", &data_file, Some(600))
+        .await
+        .unwrap();
+    assert_eq!(res.size_bytes, data.len() as u64);
+    assert_eq!(res.sha256, data_sha);
+    assert_eq!(
+        live_store
+            .get_bytes("soldr/8008/1/direct-multi.bin")
+            .unwrap(),
+        data
+    );
+
+    // Zero-byte direct upload.
+    let empty_file = tmp.path().join("empty.bin");
+    std::fs::write(&empty_file, []).unwrap();
+    let empty_sha = hex::encode(Sha256::digest([]));
+    let res_empty = client
+        .upload_file_direct("soldr/8008/1/empty.bin", &empty_file, Some(600))
+        .await
+        .unwrap();
+    assert_eq!(res_empty.size_bytes, 0);
+    assert_eq!(res_empty.sha256, empty_sha);
+    assert_eq!(
+        live_store.get_bytes("soldr/8008/1/empty.bin").unwrap(),
+        Vec::<u8>::new()
+    );
 }

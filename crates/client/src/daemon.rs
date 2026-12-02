@@ -19,9 +19,12 @@ use sha2::{Digest, Sha256};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{RwLock, Semaphore};
-use tokio_util::io::ReaderStream;
 use tracing::{error, info, warn};
 use uuid::Uuid;
+
+use crate::chunked::{
+    upload_file_chunked, ChunkedUploadOptions, ChunkedUploadRequest, DEFAULT_UPLOAD_CHUNK_SIZE,
+};
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -41,6 +44,8 @@ pub struct DaemonConfig {
     pub initial_retry_backoff: Duration,
     /// Optional artificial per-chunk delay for testing slow/trickle uploads.
     pub test_chunk_delay: Option<Duration>,
+    /// Per-request chunk size for `POST /v1/upload-chunk/{key}` (default 4 MiB).
+    pub upload_chunk_size: usize,
     /// Allow legacy filesystem-path handoff (`POST /handoff`). Disabled by default when bound to
     /// non-loopback addresses (e.g. `docker0`) to prevent cross-container host file exfiltration.
     pub allow_path_handoff: bool,
@@ -61,6 +66,7 @@ impl DaemonConfig {
             max_retries: 8,
             initial_retry_backoff: Duration::from_secs(1),
             test_chunk_delay: None,
+            upload_chunk_size: DEFAULT_UPLOAD_CHUNK_SIZE,
             allow_path_handoff: true,
         }
     }
@@ -611,61 +617,37 @@ impl DaemonState {
     }
 
     async fn upload_once(&self, rec: &JobRecord) -> Result<(), (bool, String)> {
-        let file = File::open(&rec.blob_path)
-            .await
-            .map_err(|e| (false, format!("cannot open spooled blob: {e}")))?;
-
-        let stream = ReaderStream::with_capacity(file, 64 * 1024);
-        let body = if let Some(delay) = self.config.test_chunk_delay {
-            use futures::StreamExt;
-            let delayed = stream.then(move |item| async move {
-                tokio::time::sleep(delay).await;
-                item
-            });
-            reqwest::Body::wrap_stream(delayed)
-        } else {
-            reqwest::Body::wrap_stream(stream)
+        let req = ChunkedUploadRequest {
+            base_url: &self.config.upstream_url,
+            token: (!self.config.upload_token.is_empty())
+                .then_some(self.config.upload_token.as_str()),
+            key: &rec.key,
+            file_path: &rec.blob_path,
+            size_bytes: rec.size_bytes,
+            sha256: &rec.sha256,
+            content_type: &rec.content_type,
+            ttl_secs: rec.ttl_secs,
+            existing_upload_id: rec.upload_id.as_deref(),
+        };
+        let opts = ChunkedUploadOptions {
+            chunk_size: self.config.upload_chunk_size,
+            max_chunk_retries: 5,
+            initial_chunk_backoff: self.config.initial_retry_backoff,
+            max_complete_retries: 5,
+            test_chunk_delay: self.config.test_chunk_delay,
         };
 
-        let url = format!("{}/v1/upload/{}", self.config.upstream_url, rec.key);
-        let mut req = self
-            .http
-            .put(&url)
-            .header("content-type", &rec.content_type)
-            .header("x-artifact-sha256", &rec.sha256)
-            .header("x-artifact-size", rec.size_bytes.to_string())
-            .body(body);
-        if !self.config.upload_token.is_empty() {
-            req = req.bearer_auth(&self.config.upload_token);
-        }
-        if let Some(ref uid) = rec.upload_id {
-            req = req.header("x-upload-id", uid);
-        }
-        if let Some(ttl) = rec.ttl_secs {
-            req = req.header("x-artifact-ttl-secs", ttl.to_string());
-        }
-
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| (true, format!("network error: {e}")))?;
-        let status = resp.status();
-        if status.is_success() {
-            return Ok(());
-        }
-        let body_text = resp.text().await.unwrap_or_default();
-        // 409 Conflict when artifact is already Ready can happen on retry after a response drop.
-        if status == StatusCode::CONFLICT && body_text.contains("conflict") {
-            // Check HEAD to see if it's already Ready with our SHA-256!
-            if self.verify_already_ready(&rec.key, &rec.sha256).await {
-                return Ok(());
+        match upload_file_chunked(&self.http, &req, &opts).await {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                if err.status() == Some(StatusCode::CONFLICT.as_u16())
+                    && self.verify_already_ready(&rec.key, &rec.sha256).await
+                {
+                    return Ok(());
+                }
+                Err((err.is_retryable(), err.message().to_string()))
             }
         }
-        let retryable = status.is_server_error()
-            || status == StatusCode::REQUEST_TIMEOUT
-            || status == StatusCode::TOO_MANY_REQUESTS
-            || status == StatusCode::CONFLICT;
-        Err((retryable, format!("HTTP {status}: {body_text}")))
     }
 
     async fn verify_already_ready(&self, key: &str, expected_sha256: &str) -> bool {

@@ -12,6 +12,7 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::io::ReaderStream;
 use tracing::{info, warn};
 
+use crate::chunked::{upload_file_chunked, ChunkedUploadOptions, ChunkedUploadRequest};
 use crate::daemon::HandoffResponse;
 
 #[derive(Debug, Error)]
@@ -72,6 +73,7 @@ pub struct ArtifactClient {
     http: Client,
     /// Separate client that does NOT send our Bearer token when following presigned R2 URLs!
     r2_http: Client,
+    chunk_upload_opts: ChunkedUploadOptions,
 }
 
 impl ArtifactClient {
@@ -92,7 +94,13 @@ impl ArtifactClient {
             token,
             http,
             r2_http,
+            chunk_upload_opts: ChunkedUploadOptions::default(),
         })
+    }
+
+    pub fn with_chunk_upload_options(mut self, opts: ChunkedUploadOptions) -> Self {
+        self.chunk_upload_opts = opts;
+        self
     }
 
     /// Hand off a file to the local runner uploader daemon by streaming its body over HTTP
@@ -164,7 +172,8 @@ impl ArtifactClient {
         Ok(HandoffOutcome::DirectUpload(uploaded))
     }
 
-    /// Directly stream a local file to `PUT /v1/upload/{key}`.
+    /// Directly upload a local file using sequential 4 MiB HTTP chunks
+    /// (`POST /v1/upload-chunk/{key}` + `POST /v1/upload-complete/{key}`).
     pub async fn upload_file_direct(
         &self,
         key: &str,
@@ -172,41 +181,45 @@ impl ArtifactClient {
         ttl_secs: Option<u64>,
     ) -> Result<UploadCompleteResponse, ClientError> {
         let (size, sha256) = compute_file_sha256(src_path).await?;
-        let file = File::open(src_path).await?;
-        let stream = ReaderStream::with_capacity(file, 64 * 1024);
-        let url = format!(
-            "{}/v1/upload/{}",
-            self.base_url,
-            key.trim_start_matches('/')
-        );
-        let mut req = self
-            .http
-            .put(&url)
-            .header("content-type", "application/octet-stream")
-            .header("x-artifact-sha256", &sha256)
-            .header("x-artifact-size", size.to_string())
-            .body(reqwest::Body::wrap_stream(stream));
-        if let Some(ref tok) = self.token {
-            req = req.bearer_auth(tok);
+        let req = ChunkedUploadRequest {
+            base_url: &self.base_url,
+            token: self.token.as_deref(),
+            key,
+            file_path: src_path,
+            size_bytes: size,
+            sha256: &sha256,
+            content_type: "application/octet-stream",
+            ttl_secs,
+            existing_upload_id: None,
+        };
+
+        let max_session_attempts = 3usize;
+        let mut session_backoff = self.chunk_upload_opts.initial_chunk_backoff;
+        for attempt in 1..=max_session_attempts {
+            match upload_file_chunked(&self.http, &req, &self.chunk_upload_opts).await {
+                Ok(resp) => return Ok(resp),
+                Err(err) if err.is_retryable() && attempt < max_session_attempts => {
+                    warn!(
+                        key,
+                        attempt,
+                        error = %err.message(),
+                        "direct chunked upload session failed transiently; re-registering from offset 0"
+                    );
+                    tokio::time::sleep(session_backoff).await;
+                    session_backoff = (session_backoff * 2).min(Duration::from_secs(30));
+                }
+                Err(err) => {
+                    return Err(match err.status() {
+                        Some(status) => ClientError::ServerStatus {
+                            status,
+                            body: err.message().to_string(),
+                        },
+                        None => ClientError::Http(err.message().to_string()),
+                    });
+                }
+            }
         }
-        if let Some(ttl) = ttl_secs {
-            req = req.header("x-artifact-ttl-secs", ttl.to_string());
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| ClientError::Http(e.to_string()))?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(ClientError::ServerStatus {
-                status: status.as_u16(),
-                body,
-            });
-        }
-        resp.json::<UploadCompleteResponse>()
-            .await
-            .map_err(|e| ClientError::Http(e.to_string()))
+        unreachable!("loop returns on final attempt")
     }
 
     /// Fetch an artifact using the lease protocol:

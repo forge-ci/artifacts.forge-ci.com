@@ -518,20 +518,37 @@ pub fn pack_paths_to_tar(
         let abs = if input.is_absolute() {
             input.clone()
         } else if let Some(base) = base_dir {
-            base.join(input)
+            let joined = base.join(input);
+            if input.exists() && (input.strip_prefix(base).is_ok() || !joined.exists()) {
+                input.clone()
+            } else {
+                joined
+            }
         } else {
             input.clone()
         };
-        let rel = if let Some(base) = base_dir {
+        let rel: PathBuf = if let Some(base) = base_dir {
             abs.strip_prefix(base)
-                .unwrap_or_else(|_| Path::new(abs.file_name().unwrap_or_default()))
+                .ok()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .or_else(|| {
+                    let canon_abs = std::fs::canonicalize(&abs).ok()?;
+                    let canon_base = std::fs::canonicalize(base).ok()?;
+                    canon_abs
+                        .strip_prefix(&canon_base)
+                        .ok()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(Path::to_path_buf)
+                })
+                .unwrap_or_else(|| PathBuf::from(abs.file_name().unwrap_or_default()))
         } else {
-            Path::new(abs.file_name().unwrap_or_default())
+            PathBuf::from(abs.file_name().unwrap_or_default())
         };
         if abs.is_dir() {
-            builder.append_dir_all(rel, &abs)?;
+            builder.append_dir_all(&rel, &abs)?;
         } else if abs.is_file() {
-            builder.append_path_with_name(&abs, rel)?;
+            builder.append_path_with_name(&abs, &rel)?;
         } else {
             return Err(ClientError::InvalidPath(format!(
                 "input path does not exist: {}",
@@ -551,4 +568,84 @@ pub fn extract_tar_atomic(tar_path: &Path, dest_dir: &Path) -> Result<(), Client
     archive.set_preserve_permissions(true);
     archive.unpack(dest_dir)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list_tar_entries(tar_path: &Path) -> Vec<String> {
+        let file = std::fs::File::open(tar_path).unwrap();
+        let mut archive = tar::Archive::new(file);
+        let mut names: Vec<String> = archive
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    struct CwdGuard(PathBuf);
+
+    impl Drop for CwdGuard {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+
+    #[test]
+    fn pack_paths_to_tar_handles_base_dir_prefixed_and_relative_inputs_identically() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dist = tmp.path().join("dist");
+        std::fs::create_dir_all(dist.join("package")).unwrap();
+        std::fs::write(dist.join("package/soldr"), b"binary-bytes").unwrap();
+        std::fs::write(dist.join("tests.tar.zst"), b"archive-bytes").unwrap();
+
+        let prev = std::env::current_dir().unwrap();
+        let _guard = CwdGuard(prev);
+        std::env::set_current_dir(tmp.path()).unwrap();
+
+        // 1. --base-dir dist --path dist/package --path dist/tests.tar.zst
+        let tar_prefixed = tmp.path().join("prefixed.tar");
+        pack_paths_to_tar(
+            Some(Path::new("dist")),
+            &[
+                PathBuf::from("dist/package"),
+                PathBuf::from("dist/tests.tar.zst"),
+            ],
+            &tar_prefixed,
+        )
+        .unwrap();
+
+        // 2. --base-dir dist --path package --path tests.tar.zst
+        let tar_relative = tmp.path().join("relative.tar");
+        pack_paths_to_tar(
+            Some(Path::new("dist")),
+            &[PathBuf::from("package"), PathBuf::from("tests.tar.zst")],
+            &tar_relative,
+        )
+        .unwrap();
+
+        // 3. --base-dir ./dist --path dist/package --path dist/tests.tar.zst (canonicalized strip_prefix)
+        let tar_dotslash = tmp.path().join("dotslash.tar");
+        pack_paths_to_tar(
+            Some(Path::new("./dist")),
+            &[
+                PathBuf::from("dist/package"),
+                PathBuf::from("dist/tests.tar.zst"),
+            ],
+            &tar_dotslash,
+        )
+        .unwrap();
+
+        let entries_prefixed = list_tar_entries(&tar_prefixed);
+        let entries_relative = list_tar_entries(&tar_relative);
+        let entries_dotslash = list_tar_entries(&tar_dotslash);
+
+        assert_eq!(entries_prefixed, entries_relative);
+        assert_eq!(entries_prefixed, entries_dotslash);
+        assert!(entries_prefixed.contains(&"package/soldr".to_string()));
+        assert!(entries_prefixed.contains(&"tests.tar.zst".to_string()));
+    }
 }

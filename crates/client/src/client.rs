@@ -1,5 +1,7 @@
+use std::fmt;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -19,6 +21,72 @@ use crate::chunked::{upload_file_chunked, ChunkedUploadOptions, ChunkedUploadReq
 use crate::daemon::{HandoffResponse, UploadPriority};
 
 const TAR_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Standard 4-byte Zstandard frame magic header (`0x28 0xB5 0x2F 0xFD`).
+pub const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+
+/// Default Zstandard compression level used when streaming compression is enabled.
+pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
+
+/// Minimum Zstandard compression level supported by `--compress-level`.
+pub const MIN_ZSTD_LEVEL: i32 = 1;
+
+/// Maximum Zstandard compression level supported by `--compress-level`.
+pub const MAX_ZSTD_LEVEL: i32 = 19;
+
+/// File extensions that are already compressed and should be bypassed by `CompressionMode::Auto`.
+const COMPRESSED_EXTENSIONS: &[&str] = &[
+    "zst", "zstd", "gz", "tgz", "xz", "txz", "bz2", "tbz2", "lz4", "lzma", "br", "7z", "zip",
+    "whl", "jar", "war", "apk", "ipa", "dmg", "png", "jpg", "jpeg", "webp", "avif", "gif", "mp4",
+    "mkv", "webm", "mov", "mp3", "ogg", "flac", "aac", "woff2", "deb", "rpm",
+];
+
+/// Streaming compression mode for tar handoffs (`none`, `auto`, or `zstd`).
+///
+/// - `none` (default): stream uncompressed `.tar` (100% safe for rolling upgrades with older
+///   v0.3/v0.4.0 `fetch --extract` clients that do not yet sniff zstd magic bytes).
+/// - `auto`: inspect input paths and enable streaming `zstd` unless all input regular files are
+///   already compressed (by extension or compressed format magic bytes).
+/// - `zstd`: unconditionally wrap the tar stream in streaming `zstd`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum CompressionMode {
+    #[default]
+    None,
+    Auto,
+    Zstd,
+}
+
+impl CompressionMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Auto => "auto",
+            Self::Zstd => "zstd",
+        }
+    }
+}
+
+impl fmt::Display for CompressionMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for CompressionMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "" => Ok(Self::None),
+            "auto" => Ok(Self::Auto),
+            "zstd" | "zst" => Ok(Self::Zstd),
+            other => Err(format!(
+                "invalid compression mode '{other}' (expected none, auto, or zstd)"
+            )),
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum ClientError {
@@ -358,6 +426,10 @@ impl ArtifactClient {
     /// directly into `PUT {daemon_url}/v1/handoff/{key}` (writing ZERO temporary `.tar` bytes to
     /// container `/tmp`). Falls back cleanly to packing & uploading directly to
     /// `artifacts.forge-ci.com` if `fallback_direct` is true and the daemon is unreachable.
+    ///
+    /// Defaults to uncompressed `.tar` (`CompressionMode::None`) for full compatibility with older
+    /// `fetch --extract` clients. Use [`Self::handoff_paths_streaming_with_compression`] to enable
+    /// streaming `zstd` (`CompressionMode::Auto` or `CompressionMode::Zstd`).
     #[allow(clippy::too_many_arguments)]
     pub async fn handoff_paths_streaming(
         &self,
@@ -369,7 +441,69 @@ impl ArtifactClient {
         fallback_direct: bool,
         priority: UploadPriority,
     ) -> Result<HandoffOutcome, ClientError> {
+        self.handoff_paths_streaming_with_compression(
+            daemon_url,
+            key,
+            base_dir,
+            paths,
+            ttl_secs,
+            fallback_direct,
+            priority,
+            CompressionMode::None,
+            DEFAULT_ZSTD_LEVEL,
+        )
+        .await
+    }
+
+    /// Zero-temp-file streaming tar handoff with optional transparent streaming `zstd` compression.
+    ///
+    /// Streams `tar::Builder -> [zstd::stream::write::Encoder] -> PUT {daemon_url}/v1/handoff/{key}`
+    /// directly with zero temporary files. When `compression` is [`CompressionMode::Auto`], inputs
+    /// are inspected first and `zstd` is bypassed if every regular file is already compressed (by
+    /// extension or compressed magic bytes).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handoff_paths_streaming_with_compression(
+        &self,
+        daemon_url: Option<&str>,
+        key: &str,
+        base_dir: Option<&Path>,
+        paths: &[PathBuf],
+        ttl_secs: Option<u64>,
+        fallback_direct: bool,
+        priority: UploadPriority,
+        compression: CompressionMode,
+        compress_level: i32,
+    ) -> Result<HandoffOutcome, ClientError> {
         let resolved = resolve_tar_inputs(base_dir, paths)?;
+        let use_zstd = match compression {
+            CompressionMode::None => false,
+            CompressionMode::Zstd => true,
+            CompressionMode::Auto => {
+                let entries_for_probe = resolved.clone();
+                tokio::task::spawn_blocking(move || {
+                    should_compress_tar_entries(&entries_for_probe, CompressionMode::Auto)
+                })
+                .await
+                .map_err(|e| {
+                    ClientError::Io(std::io::Error::other(format!(
+                        "compression probe join error: {e}"
+                    )))
+                })?
+            }
+        };
+        let level = compress_level.clamp(MIN_ZSTD_LEVEL, MAX_ZSTD_LEVEL);
+        let content_type = if use_zstd {
+            "application/zstd"
+        } else {
+            "application/x-tar"
+        };
+        debug!(
+            key,
+            compress_mode = compression.as_str(),
+            use_zstd,
+            compress_level = level,
+            "starting streaming tar handoff"
+        );
 
         if let Some(durl) = daemon_url.filter(|s| !s.trim().is_empty()) {
             let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
@@ -377,11 +511,8 @@ impl ArtifactClient {
             let err_tx = tx.clone();
             let writer_handle = tokio::task::spawn_blocking(move || -> Result<(), ClientError> {
                 let writer = ChannelTarWriter::new(tx);
-                match write_resolved_paths_to_tar(&entries_for_thread, writer) {
-                    Ok(mut w) => {
-                        w.flush()?;
-                        Ok(())
-                    }
+                match write_resolved_paths_to_stream(&entries_for_thread, writer, use_zstd, level) {
+                    Ok(_) => Ok(()),
                     Err(e) => {
                         let _ = err_tx.blocking_send(Err(std::io::Error::other(e.to_string())));
                         Err(e)
@@ -401,7 +532,7 @@ impl ArtifactClient {
                 .r2_http
                 .put(&endpoint)
                 .timeout(Duration::from_secs(600))
-                .header("content-type", "application/x-tar")
+                .header("content-type", content_type)
                 .header("x-artifact-priority", priority.as_str())
                 .body(reqwest::Body::wrap_stream(stream));
             if let Some(ttl) = ttl_secs {
@@ -453,15 +584,15 @@ impl ArtifactClient {
             }
         }
 
-        // Fallback (or no daemon configured): pack to temporary tar and upload directly.
+        // Fallback (or no daemon configured): pack to temporary archive and upload directly.
+        let ext = if use_zstd { "tar.zst" } else { "tar" };
         let tmp_tar = TempFileGuard::new(
-            std::env::temp_dir().join(format!("forge-artifact-{}.tar", Uuid::new_v4())),
+            std::env::temp_dir().join(format!("forge-artifact-{}.{ext}", Uuid::new_v4())),
         );
         let tar_path = tmp_tar.path().to_path_buf();
         tokio::task::spawn_blocking(move || -> Result<(), ClientError> {
             let out_file = std::fs::File::create(&tar_path)?;
-            let mut w = write_resolved_paths_to_tar(&resolved, out_file)?;
-            w.flush()?;
+            write_resolved_paths_to_stream(&resolved, out_file, use_zstd, level)?;
             Ok(())
         })
         .await
@@ -470,7 +601,7 @@ impl ArtifactClient {
         })??;
 
         let uploaded = self
-            .upload_file_direct(key, tmp_tar.path(), ttl_secs)
+            .upload_file_direct_with_content_type(key, tmp_tar.path(), ttl_secs, content_type)
             .await?;
         Ok(HandoffOutcome::DirectUpload(uploaded))
     }
@@ -483,6 +614,22 @@ impl ArtifactClient {
         src_path: &Path,
         ttl_secs: Option<u64>,
     ) -> Result<UploadCompleteResponse, ClientError> {
+        self.upload_file_direct_with_content_type(
+            key,
+            src_path,
+            ttl_secs,
+            "application/octet-stream",
+        )
+        .await
+    }
+
+    async fn upload_file_direct_with_content_type(
+        &self,
+        key: &str,
+        src_path: &Path,
+        ttl_secs: Option<u64>,
+        content_type: &str,
+    ) -> Result<UploadCompleteResponse, ClientError> {
         let (size, sha256) = compute_file_sha256(src_path).await?;
         let req = ChunkedUploadRequest {
             base_url: &self.base_url,
@@ -491,7 +638,7 @@ impl ArtifactClient {
             file_path: src_path,
             size_bytes: size,
             sha256: &sha256,
-            content_type: "application/octet-stream",
+            content_type,
             ttl_secs,
             existing_upload_id: None,
         };
@@ -1297,6 +1444,108 @@ fn resolve_tar_inputs(
     Ok(resolved)
 }
 
+fn has_compressed_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| {
+            COMPRESSED_EXTENSIONS
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        })
+        .unwrap_or(false)
+}
+
+fn has_compressed_magic(head: &[u8]) -> bool {
+    // Zstandard frame: 28 B5 2F FD
+    head.starts_with(&ZSTD_MAGIC)
+        // Gzip: 1F 8B
+        || head.starts_with(&[0x1F, 0x8B])
+        // XZ: FD 37 7A 58 5A 00
+        || head.starts_with(&[0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00])
+        // Bzip2: "BZh"
+        || head.starts_with(b"BZh")
+        // ZIP / PK archive: 50 4B 03 04
+        || head.starts_with(&[0x50, 0x4B, 0x03, 0x04])
+        // LZ4 frame: 04 22 4D 18
+        || head.starts_with(&[0x04, 0x22, 0x4D, 0x18])
+        // 7-Zip: 37 7A BC AF 27 1C
+        || head.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C])
+        // PNG: 89 50 4E 47
+        || head.starts_with(&[0x89, 0x50, 0x4E, 0x47])
+        // JPEG: FF D8 FF
+        || head.starts_with(&[0xFF, 0xD8, 0xFF])
+}
+
+fn is_file_already_compressed(path: &Path) -> bool {
+    if has_compressed_extension(path) {
+        return true;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 6];
+    let mut filled = 0usize;
+    while filled < head.len() {
+        match file.read(&mut head[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    has_compressed_magic(&head[..filled])
+}
+
+fn dir_has_uncompressed_file(root: &Path) -> std::io::Result<bool> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry_res in std::fs::read_dir(&dir)? {
+            let entry = entry_res?;
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file() && !is_file_already_compressed(&entry.path()) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn should_compress_tar_entries(
+    entries: &[(PathBuf, PathBuf, bool)],
+    mode: CompressionMode,
+) -> bool {
+    match mode {
+        CompressionMode::None => false,
+        CompressionMode::Zstd => true,
+        CompressionMode::Auto => {
+            for (abs, _rel, is_dir) in entries {
+                if *is_dir {
+                    match dir_has_uncompressed_file(abs) {
+                        Ok(true) => return true,
+                        Ok(false) => {}
+                        Err(_) => return true,
+                    }
+                } else if !is_file_already_compressed(abs) {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+/// Determine whether a set of tar input paths would be zstd-compressed under `mode`.
+pub fn should_compress_paths(
+    base_dir: Option<&Path>,
+    inputs: &[PathBuf],
+    mode: CompressionMode,
+) -> Result<bool, ClientError> {
+    let resolved = resolve_tar_inputs(base_dir, inputs)?;
+    Ok(should_compress_tar_entries(&resolved, mode))
+}
+
 fn write_resolved_paths_to_tar<W: Write>(
     entries: &[(PathBuf, PathBuf, bool)],
     writer: W,
@@ -1314,6 +1563,26 @@ fn write_resolved_paths_to_tar<W: Write>(
     Ok(builder.into_inner()?)
 }
 
+fn write_resolved_paths_to_stream<W: Write>(
+    entries: &[(PathBuf, PathBuf, bool)],
+    writer: W,
+    compress_zstd: bool,
+    zstd_level: i32,
+) -> Result<W, ClientError> {
+    if compress_zstd {
+        let level = zstd_level.clamp(MIN_ZSTD_LEVEL, MAX_ZSTD_LEVEL);
+        let encoder = zstd::stream::write::Encoder::new(writer, level)?;
+        let encoder = write_resolved_paths_to_tar(entries, encoder)?;
+        let mut inner = encoder.finish()?;
+        inner.flush()?;
+        Ok(inner)
+    } else {
+        let mut inner = write_resolved_paths_to_tar(entries, writer)?;
+        inner.flush()?;
+        Ok(inner)
+    }
+}
+
 /// Bundle one or more files/directories into an uncompressed tar archive (preserving executable bits).
 /// Avoids wasting CPU re-compressing already-zstd-compressed `.tar.zst` archives.
 pub fn pack_paths_to_tar(
@@ -1321,11 +1590,30 @@ pub fn pack_paths_to_tar(
     inputs: &[PathBuf],
     out_tar: &Path,
 ) -> Result<(), ClientError> {
-    let resolved = resolve_tar_inputs(base_dir, inputs)?;
-    let out_file = std::fs::File::create(out_tar)?;
-    let mut w = write_resolved_paths_to_tar(&resolved, out_file)?;
-    w.flush()?;
+    pack_paths_to_tar_with_compression(
+        base_dir,
+        inputs,
+        out_tar,
+        CompressionMode::None,
+        DEFAULT_ZSTD_LEVEL,
+    )?;
     Ok(())
+}
+
+/// Bundle one or more files/directories into a `.tar` or streaming zstd-compressed `.tar.zst`
+/// archive (preserving executable bits). Returns `true` if zstd compression was applied.
+pub fn pack_paths_to_tar_with_compression(
+    base_dir: Option<&Path>,
+    inputs: &[PathBuf],
+    out_tar: &Path,
+    compression: CompressionMode,
+    compress_level: i32,
+) -> Result<bool, ClientError> {
+    let resolved = resolve_tar_inputs(base_dir, inputs)?;
+    let use_zstd = should_compress_tar_entries(&resolved, compression);
+    let out_file = std::fs::File::create(out_tar)?;
+    write_resolved_paths_to_stream(&resolved, out_file, use_zstd, compress_level)?;
+    Ok(use_zstd)
 }
 
 fn create_sibling_staging_dir(dest_dir: &Path) -> Result<StagingDirGuard, ClientError> {
@@ -1477,10 +1765,75 @@ fn ensure_no_symlink_ancestors(root: &Path, rel: &Path) -> Result<(), ClientErro
     Ok(())
 }
 
-/// Strictly unpack a tar stream into `dest_dir`, rejecting `..`, absolute paths, symlinks
-/// escaping `dest_dir`, symlink-directory traversals, and device/FIFO entries while preserving
-/// executable file permissions.
-pub fn unpack_tar_strict<R: Read>(reader: R, dest_dir: &Path) -> Result<(), ClientError> {
+struct PrefixedReader<R> {
+    prefix: [u8; 4],
+    prefix_pos: usize,
+    prefix_len: usize,
+    inner: R,
+}
+
+impl<R> PrefixedReader<R> {
+    fn new(prefix: [u8; 4], prefix_len: usize, inner: R) -> Self {
+        Self {
+            prefix,
+            prefix_pos: 0,
+            prefix_len,
+            inner,
+        }
+    }
+}
+
+impl<R: Read> Read for PrefixedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.prefix_pos < self.prefix_len {
+            let avail = self.prefix_len - self.prefix_pos;
+            let n = avail.min(buf.len());
+            buf[..n].copy_from_slice(&self.prefix[self.prefix_pos..self.prefix_pos + n]);
+            self.prefix_pos += n;
+            return Ok(n);
+        }
+        self.inner.read(buf)
+    }
+}
+
+fn read_magic_prefix<R: Read>(reader: &mut R) -> std::io::Result<([u8; 4], usize)> {
+    let mut prefix = [0u8; 4];
+    let mut filled = 0usize;
+    while filled < prefix.len() {
+        match reader.read(&mut prefix[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((prefix, filled))
+}
+
+/// Strictly unpack a tar (or transparently zstd-compressed tar) stream into `dest_dir`,
+/// rejecting `..`, absolute paths, symlinks escaping `dest_dir`, symlink-directory traversals,
+/// and device/FIFO entries while preserving executable file permissions.
+///
+/// Sniffs the first 4 bytes of `reader`: if they match the Zstandard frame magic
+/// (`0x28 0xB5 0x2F 0xFD`), wraps the stream in `zstd::stream::read::Decoder` before unpacking;
+/// otherwise unpacks the raw tar stream directly.
+pub fn unpack_tar_strict<R: Read>(mut reader: R, dest_dir: &Path) -> Result<(), ClientError> {
+    let (prefix, filled) = read_magic_prefix(&mut reader)?;
+    let prefixed = PrefixedReader::new(prefix, filled, reader);
+    if filled == ZSTD_MAGIC.len() && prefix == ZSTD_MAGIC {
+        debug!("detected zstd frame magic (28 B5 2F FD); streaming through zstd decoder");
+        let mut decoder = zstd::stream::read::Decoder::new(prefixed)?;
+        unpack_tar_entries(&mut decoder, dest_dir)?;
+        // Drain any trailing tar padding and zstd frame epilogue/checksum so zstd verifies
+        // frame integrity and consumes the compressed stream cleanly to EOF.
+        std::io::copy(&mut decoder, &mut std::io::sink())?;
+        Ok(())
+    } else {
+        unpack_tar_entries(prefixed, dest_dir)
+    }
+}
+
+fn unpack_tar_entries<R: Read>(reader: R, dest_dir: &Path) -> Result<(), ClientError> {
     let mut archive = tar::Archive::new(reader);
     for entry_res in archive.entries()? {
         let mut entry = entry_res?;
@@ -1603,8 +1956,9 @@ pub fn unpack_tar_strict<R: Read>(reader: R, dest_dir: &Path) -> Result<(), Clie
     Ok(())
 }
 
-/// Extract a `.tar` archive atomically into `dest_dir` via a sibling staging directory
-/// (strictly rejecting path traversal entries and preserving executable permissions).
+/// Extract a `.tar` or zstd-compressed `.tar.zst` archive atomically into `dest_dir` via a
+/// sibling staging directory (auto-detecting zstd frame magic, strictly rejecting path traversal
+/// entries, and preserving executable permissions).
 pub fn extract_tar_atomic(tar_path: &Path, dest_dir: &Path) -> Result<(), ClientError> {
     let mut staging_guard = create_sibling_staging_dir(dest_dir)?;
     let file = std::fs::File::open(tar_path)?;
@@ -1786,5 +2140,212 @@ mod tests {
             std::fs::read_link(out.join("bin/tool-alias")).unwrap(),
             PathBuf::from("tool")
         );
+    }
+
+    #[test]
+    fn compression_mode_parsing_and_auto_detection() {
+        assert_eq!(
+            "none".parse::<CompressionMode>().unwrap(),
+            CompressionMode::None
+        );
+        assert_eq!(
+            "auto".parse::<CompressionMode>().unwrap(),
+            CompressionMode::Auto
+        );
+        assert_eq!(
+            "zstd".parse::<CompressionMode>().unwrap(),
+            CompressionMode::Zstd
+        );
+        assert_eq!(
+            "ZST".parse::<CompressionMode>().unwrap(),
+            CompressionMode::Zstd
+        );
+        assert!("gzip".parse::<CompressionMode>().is_err());
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+
+        // Already-compressed files by extension.
+        let zst_file = dir.join("tests.tar.zst");
+        std::fs::write(&zst_file, b"already-zst-by-ext").unwrap();
+        let gz_file = dir.join("logs.tar.gz");
+        std::fs::write(&gz_file, b"already-gz-by-ext").unwrap();
+        let compressed_dir = dir.join("only-compressed");
+        std::fs::create_dir_all(&compressed_dir).unwrap();
+        std::fs::write(compressed_dir.join("a.tar.zst"), b"zst").unwrap();
+        std::fs::write(compressed_dir.join("b.zip"), b"zip").unwrap();
+        std::fs::write(compressed_dir.join("c.png"), b"png").unwrap();
+
+        // Already-compressed files detected by magic bytes (no compressed extension).
+        let zstd_magic_file = dir.join("opaque-zstd.bin");
+        std::fs::write(&zstd_magic_file, [0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x01]).unwrap();
+        let gzip_magic_file = dir.join("opaque-gzip.dat");
+        std::fs::write(&gzip_magic_file, [0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00]).unwrap();
+
+        // Uncompressed raw binary/text directory.
+        let raw_dir = dir.join("raw-dist");
+        std::fs::create_dir_all(raw_dir.join("bin")).unwrap();
+        std::fs::write(raw_dir.join("bin/soldr"), b"\x7fELFraw-binary-payload").unwrap();
+
+        // Mixed directory: one compressed file + one raw binary.
+        let mixed_dir = dir.join("mixed-dist");
+        std::fs::create_dir_all(&mixed_dir).unwrap();
+        std::fs::write(mixed_dir.join("tests.tar.zst"), b"zst").unwrap();
+        std::fs::write(mixed_dir.join("soldr"), b"\x7fELFraw-binary").unwrap();
+
+        // Empty directory.
+        let empty_dir = dir.join("empty-dir");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+
+        // Mode::None always bypasses; Mode::Zstd always compresses.
+        assert!(!should_compress_paths(
+            Some(dir),
+            std::slice::from_ref(&raw_dir),
+            CompressionMode::None
+        )
+        .unwrap());
+        assert!(should_compress_paths(
+            Some(dir),
+            std::slice::from_ref(&zst_file),
+            CompressionMode::Zstd
+        )
+        .unwrap());
+
+        // Mode::Auto bypasses when ALL regular files are already compressed (ext or magic).
+        assert!(!should_compress_paths(
+            Some(dir),
+            std::slice::from_ref(&zst_file),
+            CompressionMode::Auto
+        )
+        .unwrap());
+        assert!(
+            !should_compress_paths(Some(dir), &[zst_file, gz_file], CompressionMode::Auto).unwrap()
+        );
+        assert!(
+            !should_compress_paths(Some(dir), &[compressed_dir], CompressionMode::Auto).unwrap()
+        );
+        assert!(!should_compress_paths(
+            Some(dir),
+            &[zstd_magic_file, gzip_magic_file],
+            CompressionMode::Auto
+        )
+        .unwrap());
+        assert!(!should_compress_paths(Some(dir), &[empty_dir], CompressionMode::Auto).unwrap());
+
+        // Mode::Auto enables streaming zstd when any regular file is uncompressed.
+        assert!(should_compress_paths(Some(dir), &[raw_dir], CompressionMode::Auto).unwrap());
+        assert!(should_compress_paths(Some(dir), &[mixed_dir], CompressionMode::Auto).unwrap());
+    }
+
+    struct OneByteReader<R>(R);
+
+    impl<R: Read> Read for OneByteReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            self.0.read(&mut buf[..1])
+        }
+    }
+
+    #[test]
+    fn pack_and_unpack_zstd_transparent_magic_detection_and_security() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(src.join("bin")).unwrap();
+        let payload: Vec<u8> = b"forge-ci-compressible-binary-segment-0123456789\n"
+            .iter()
+            .copied()
+            .cycle()
+            .take(128 * 1024)
+            .collect();
+        let exe = src.join("bin/tool");
+        std::fs::write(&exe, &payload).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink("tool", src.join("bin/tool-alias")).unwrap();
+        }
+
+        let raw_tar = tmp.path().join("bundle.tar");
+        let used_raw = pack_paths_to_tar_with_compression(
+            Some(&src),
+            &[src.join("bin")],
+            &raw_tar,
+            CompressionMode::None,
+            DEFAULT_ZSTD_LEVEL,
+        )
+        .unwrap();
+        assert!(!used_raw);
+
+        let zst_tar = tmp.path().join("bundle.tar.zst");
+        let used_zst = pack_paths_to_tar_with_compression(
+            Some(&src),
+            &[src.join("bin")],
+            &zst_tar,
+            CompressionMode::Zstd,
+            DEFAULT_ZSTD_LEVEL,
+        )
+        .unwrap();
+        assert!(used_zst);
+
+        let raw_bytes = std::fs::read(&raw_tar).unwrap();
+        let zst_bytes = std::fs::read(&zst_tar).unwrap();
+        assert!(!raw_bytes.starts_with(&ZSTD_MAGIC));
+        assert!(zst_bytes.starts_with(&ZSTD_MAGIC));
+        assert!(
+            zst_bytes.len() * 10 < raw_bytes.len(),
+            "expected zstd archive ({}) to be >10x smaller than raw tar ({})",
+            zst_bytes.len(),
+            raw_bytes.len()
+        );
+
+        // Extract BOTH raw tar and zstd tar via the same transparent `extract_tar_atomic`.
+        let out_raw = tmp.path().join("out-raw");
+        let out_zst = tmp.path().join("out-zst");
+        extract_tar_atomic(&raw_tar, &out_raw).unwrap();
+        extract_tar_atomic(&zst_tar, &out_zst).unwrap();
+        assert_eq!(std::fs::read(out_raw.join("bin/tool")).unwrap(), payload);
+        assert_eq!(std::fs::read(out_zst.join("bin/tool")).unwrap(), payload);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(out_zst.join("bin/tool"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o755);
+            assert_eq!(
+                std::fs::read_link(out_zst.join("bin/tool-alias")).unwrap(),
+                PathBuf::from("tool")
+            );
+        }
+
+        // Verify 1-byte-at-a-time fragmented reads still detect the 4-byte zstd magic cleanly.
+        let out_trickle = tmp.path().join("out-trickle");
+        std::fs::create_dir_all(&out_trickle).unwrap();
+        unpack_tar_strict(OneByteReader(&zst_bytes[..]), &out_trickle).unwrap();
+        assert_eq!(
+            std::fs::read(out_trickle.join("bin/tool")).unwrap(),
+            payload
+        );
+
+        // Verify path traversal inside a zstd-compressed tar is STILL strictly rejected.
+        let evil_tar = build_raw_tar_with_header_path(b"../escape.txt", b"pwned");
+        let evil_zst = zstd::stream::encode_all(&evil_tar[..], DEFAULT_ZSTD_LEVEL).unwrap();
+        assert!(evil_zst.starts_with(&ZSTD_MAGIC));
+        let out_evil = tmp.path().join("out-evil");
+        std::fs::create_dir_all(&out_evil).unwrap();
+        let err = unpack_tar_strict(&evil_zst[..], &out_evil).unwrap_err();
+        assert!(matches!(err, ClientError::InvalidPath(_)), "got {err:?}");
+        assert!(!tmp.path().join("escape.txt").exists());
+
+        // Verify truncated zstd stream returns an error rather than silently succeeding.
+        let truncated = &zst_bytes[..zst_bytes.len() / 2];
+        let out_trunc = tmp.path().join("out-trunc");
+        std::fs::create_dir_all(&out_trunc).unwrap();
+        assert!(unpack_tar_strict(truncated, &out_trunc).is_err());
     }
 }

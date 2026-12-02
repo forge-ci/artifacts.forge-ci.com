@@ -7,8 +7,9 @@ use axum::{http::StatusCode, Router};
 use forge_artifact::{
     build_daemon_router, build_peer_router, extract_tar_atomic, pack_paths_to_tar,
     upload_file_chunked, ArtifactClient, ChunkedUploadOptions, ChunkedUploadRequest, ClientError,
-    DaemonConfig, DaemonState, FetchOptions, HandoffOutcome, JobStatus, UploadPriority,
-    DEFAULT_FIRST_CHUNK_SIZE, DEFAULT_UPLOAD_CHUNK_SIZE,
+    CompressionMode, DaemonConfig, DaemonState, FetchOptions, HandoffOutcome, JobStatus,
+    UploadPriority, DEFAULT_FIRST_CHUNK_SIZE, DEFAULT_UPLOAD_CHUNK_SIZE, DEFAULT_ZSTD_LEVEL,
+    ZSTD_MAGIC,
 };
 use forge_artifacts_core::memory_store::InMemoryObjectStore;
 use forge_artifacts_core::{ArtifactRegistry, AuthConfig, JanitorConfig, RegistryConfig};
@@ -2085,5 +2086,425 @@ async fn daemon_14_upload_priority_queue_orders_high_before_normal_before_low() 
     assert_eq!(
         observed,
         vec!["blocker", "high-1", "high-2", "normal-1", "normal-2", "low-1", "low-2",]
+    );
+}
+
+/// 15. Issue #5: Optional transparent streaming `zstd` compression on tar handoffs
+///     (`none`, `zstd`, `auto`) + magic-byte auto-decompression (`28 B5 2F FD`) on
+///     `fetch --extract` across `stream_lease`, `r2_direct`, `local_lan`, and direct fallback.
+#[tokio::test]
+async fn daemon_15_streaming_zstd_handoff_and_transparent_magic_byte_extract() {
+    let tmp = TempDir::new().unwrap();
+    let r2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let r2_addr = r2_listener.local_addr().unwrap();
+    let live_store = Arc::new(InMemoryObjectStore::new(format!(
+        "http://{r2_addr}/forge-ci-artifacts"
+    )));
+    let r2_store_ref = live_store.clone();
+    tokio::spawn(async move {
+        let r = Router::new().route(
+            "/forge-ci-artifacts/{*key}",
+            get(move |AxumPath(k): AxumPath<String>| {
+                let s = r2_store_ref.clone();
+                async move {
+                    match s.get_bytes(&k) {
+                        Some(b) => (StatusCode::OK, b),
+                        None => (StatusCode::NOT_FOUND, Vec::new()),
+                    }
+                }
+            }),
+        );
+        let _ = axum::serve(r2_listener, r).await;
+    });
+
+    let registry = Arc::new(
+        ArtifactRegistry::new(
+            RegistryConfig {
+                spool_dir: tmp.path().join("server-spool"),
+                ..Default::default()
+            },
+            live_store.clone(),
+        )
+        .await
+        .unwrap(),
+    );
+    let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = srv_listener.local_addr().unwrap();
+    let srv_url = format!("http://{srv_addr}");
+    tokio::spawn(async move {
+        let _ = serve_on_listener(
+            srv_listener,
+            AppState {
+                registry,
+                auth: Arc::new(AuthConfig::from_raw_tokens(
+                    vec!["up-secret".into()],
+                    vec!["dl-secret".into()],
+                    vec![],
+                )),
+                janitor: JanitorConfig::default(),
+            },
+        )
+        .await;
+    });
+
+    let mut dcfg = DaemonConfig::new(&srv_url, "up-secret", tmp.path().join("daemon-spool"));
+    dcfg.allow_path_handoff = false;
+    dcfg.upload_chunk_size = 64 * 1024;
+    dcfg.test_chunk_delay = Some(Duration::from_millis(20));
+    let dstate = DaemonState::new(dcfg).await.unwrap();
+    let dstate_check = dstate.clone();
+    let d_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let d_addr = d_listener.local_addr().unwrap();
+    let daemon_url = format!("http://{d_addr}");
+    tokio::spawn(async move {
+        let _ = axum::serve(d_listener, build_daemon_router(dstate)).await;
+    });
+
+    // Stage a compressible directory tree (simulating cross-built binary + nested config).
+    let dist_dir = tmp.path().join("dist");
+    std::fs::create_dir_all(dist_dir.join("package/sub")).unwrap();
+    let bin_bytes: Vec<u8> = b"\x7fELF-forge-ci-compressible-binary-section-0123456789abcdef\n"
+        .iter()
+        .copied()
+        .cycle()
+        .take(256 * 1024)
+        .collect();
+    let cfg_bytes = br#"{"target":"linux-x64-musl","suite":"e2e"}"#.to_vec();
+    let bin_path = dist_dir.join("package/soldr");
+    std::fs::write(&bin_path, &bin_bytes).unwrap();
+    std::fs::write(dist_dir.join("package/sub/config.json"), &cfg_bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("soldr", dist_dir.join("package/soldr-link")).unwrap();
+    }
+
+    let up_client = ArtifactClient::new(&srv_url, Some("up-secret".into())).unwrap();
+    let dl_client = ArtifactClient::new(&srv_url, Some("dl-secret".into())).unwrap();
+
+    // --- 1. Uncompressed `.tar` handoff (`CompressionMode::None`, backwards compat) ---
+    let raw_key = "soldr/1500/1/raw-bundle.tar";
+    let raw_outcome = up_client
+        .handoff_paths_streaming_with_compression(
+            Some(&daemon_url),
+            raw_key,
+            Some(&dist_dir),
+            &[dist_dir.join("package")],
+            Some(1800),
+            false,
+            UploadPriority::Normal,
+            CompressionMode::None,
+            DEFAULT_ZSTD_LEVEL,
+        )
+        .await
+        .unwrap();
+    let (raw_job_id, raw_wire_size, raw_sha) = match raw_outcome {
+        HandoffOutcome::Daemon(r) => (r.job_id, r.size_bytes, r.sha256),
+        other => panic!("expected Daemon handoff, got {other:?}"),
+    };
+
+    let out_raw = tmp.path().join("out-raw");
+    let res_raw = dl_client
+        .fetch_extract(
+            raw_key,
+            &out_raw,
+            FetchOptions {
+                expected_sha256: Some(raw_sha.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_raw.size_bytes, raw_wire_size);
+    assert_eq!(
+        std::fs::read(out_raw.join("package/soldr")).unwrap(),
+        bin_bytes
+    );
+    assert_eq!(
+        std::fs::read(out_raw.join("package/sub/config.json")).unwrap(),
+        cfg_bytes
+    );
+
+    for _ in 0..80 {
+        if dstate_check
+            .jobs
+            .read()
+            .await
+            .get(&raw_job_id)
+            .map(|j| j.status)
+            == Some(JobStatus::Completed)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let stored_raw = live_store.get_bytes(raw_key).unwrap();
+    assert!(
+        !stored_raw.starts_with(&ZSTD_MAGIC),
+        "CompressionMode::None must produce raw uncompressed tar bytes"
+    );
+
+    // --- 2. Streaming `--compress zstd` handoff -> transparent magic-byte `fetch_extract` ---
+    let zstd_key = "soldr/1500/1/zstd-bundle.tar";
+    let zstd_outcome = up_client
+        .handoff_paths_streaming_with_compression(
+            Some(&daemon_url),
+            zstd_key,
+            Some(&dist_dir),
+            &[dist_dir.join("package")],
+            Some(1800),
+            false,
+            UploadPriority::High,
+            CompressionMode::Zstd,
+            DEFAULT_ZSTD_LEVEL,
+        )
+        .await
+        .unwrap();
+    let (zstd_job_id, zstd_wire_size, zstd_sha) = match zstd_outcome {
+        HandoffOutcome::Daemon(r) => (r.job_id, r.size_bytes, r.sha256),
+        other => panic!("expected Daemon handoff, got {other:?}"),
+    };
+    assert!(
+        zstd_wire_size * 10 < raw_wire_size,
+        "expected zstd wire size ({zstd_wire_size}) to be >10x smaller than raw tar ({raw_wire_size})"
+    );
+
+    // 2a. Extract over live cut-through `stream_lease` (same key suffix `.tar`, auto-sniffs zstd magic!).
+    let out_zstd_stream = tmp.path().join("out-zstd-stream");
+    let res_zstd_stream = dl_client
+        .fetch_extract(
+            zstd_key,
+            &out_zstd_stream,
+            FetchOptions {
+                expected_sha256: Some(zstd_sha.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_zstd_stream.mode, "stream_lease");
+    assert_eq!(res_zstd_stream.size_bytes, zstd_wire_size);
+    assert_eq!(res_zstd_stream.sha256, zstd_sha);
+    assert_eq!(
+        std::fs::read(out_zstd_stream.join("package/soldr")).unwrap(),
+        bin_bytes
+    );
+    assert_eq!(
+        std::fs::read(out_zstd_stream.join("package/sub/config.json")).unwrap(),
+        cfg_bytes
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(out_zstd_stream.join("package/soldr"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755);
+        assert_eq!(
+            std::fs::read_link(out_zstd_stream.join("package/soldr-link")).unwrap(),
+            std::path::PathBuf::from("soldr")
+        );
+    }
+
+    // Wait for daemon upload to finish and commit to R2 + local LRU cache.
+    for _ in 0..80 {
+        if dstate_check
+            .jobs
+            .read()
+            .await
+            .get(&zstd_job_id)
+            .map(|j| j.status)
+            == Some(JobStatus::Completed)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let stored_zstd = live_store.get_bytes(zstd_key).unwrap();
+    assert!(
+        stored_zstd.starts_with(&ZSTD_MAGIC),
+        "CompressionMode::Zstd wire object must start with zstd frame magic 28 B5 2F FD"
+    );
+
+    // 2b. Extract over `r2_direct`.
+    let out_zstd_r2 = tmp.path().join("out-zstd-r2");
+    let res_zstd_r2 = dl_client
+        .fetch_extract(zstd_key, &out_zstd_r2, FetchOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(res_zstd_r2.mode, "r2_direct");
+    assert_eq!(res_zstd_r2.sha256, zstd_sha);
+    assert_eq!(
+        std::fs::read(out_zstd_r2.join("package/soldr")).unwrap(),
+        bin_bytes
+    );
+
+    // 2c. Extract over `local_lan`.
+    let out_zstd_local = tmp.path().join("out-zstd-local");
+    let res_zstd_local = dl_client
+        .fetch_extract(
+            zstd_key,
+            &out_zstd_local,
+            FetchOptions {
+                daemon_url: Some(daemon_url.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_zstd_local.mode, "local_lan");
+    assert_eq!(res_zstd_local.sha256, zstd_sha);
+    assert_eq!(
+        std::fs::read(out_zstd_local.join("package/soldr")).unwrap(),
+        bin_bytes
+    );
+
+    // 2d. Direct fallback upload with `CompressionMode::Zstd` when daemon is unreachable.
+    let fb_key = "soldr/1500/1/zstd-fallback.tar";
+    let fb_outcome = up_client
+        .handoff_paths_streaming_with_compression(
+            Some("http://127.0.0.1:1"),
+            fb_key,
+            Some(&dist_dir),
+            &[dist_dir.join("package")],
+            Some(600),
+            true,
+            UploadPriority::Normal,
+            CompressionMode::Zstd,
+            DEFAULT_ZSTD_LEVEL,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(fb_outcome, HandoffOutcome::DirectUpload(_)));
+    assert!(live_store
+        .get_bytes(fb_key)
+        .unwrap()
+        .starts_with(&ZSTD_MAGIC));
+    let out_fb = tmp.path().join("out-fb");
+    dl_client
+        .fetch_extract(fb_key, &out_fb, FetchOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(out_fb.join("package/soldr")).unwrap(),
+        bin_bytes
+    );
+
+    // --- 3. `--compress auto`: bypasses already-compressed inputs, compresses raw directories ---
+    let already_dir = tmp.path().join("already-compressed");
+    std::fs::create_dir_all(&already_dir).unwrap();
+    let pre_zst = vec![0x28u8, 0xB5, 0x2F, 0xFD, 0x11, 0x22, 0x33, 0x44];
+    let pre_gz = vec![0x1Fu8, 0x8B, 0x08, 0x00, 0xAA, 0xBB, 0xCC, 0xDD];
+    std::fs::write(already_dir.join("tests.tar.zst"), &pre_zst).unwrap();
+    std::fs::write(already_dir.join("extra.tar.gz"), &pre_gz).unwrap();
+
+    // 3a. Already-compressed `.tar.zst` + `.gz` -> `auto` bypasses zstd (raw tar wire bytes).
+    let auto_skip_key = "soldr/1500/1/auto-skip.tar";
+    let skip_outcome = up_client
+        .handoff_paths_streaming_with_compression(
+            Some(&daemon_url),
+            auto_skip_key,
+            Some(&already_dir),
+            &[
+                already_dir.join("tests.tar.zst"),
+                already_dir.join("extra.tar.gz"),
+            ],
+            Some(600),
+            false,
+            UploadPriority::Normal,
+            CompressionMode::Auto,
+            DEFAULT_ZSTD_LEVEL,
+        )
+        .await
+        .unwrap();
+    let skip_job_id = match skip_outcome {
+        HandoffOutcome::Daemon(r) => r.job_id,
+        other => panic!("expected Daemon handoff, got {other:?}"),
+    };
+    for _ in 0..80 {
+        if dstate_check
+            .jobs
+            .read()
+            .await
+            .get(&skip_job_id)
+            .map(|j| j.status)
+            == Some(JobStatus::Completed)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let stored_auto_skip = live_store.get_bytes(auto_skip_key).unwrap();
+    assert!(
+        !stored_auto_skip.starts_with(&ZSTD_MAGIC),
+        "CompressionMode::Auto must bypass zstd when all inputs are already .zst/.gz"
+    );
+    let out_auto_skip = tmp.path().join("out-auto-skip");
+    dl_client
+        .fetch_extract(auto_skip_key, &out_auto_skip, FetchOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(out_auto_skip.join("tests.tar.zst")).unwrap(),
+        pre_zst
+    );
+    assert_eq!(
+        std::fs::read(out_auto_skip.join("extra.tar.gz")).unwrap(),
+        pre_gz
+    );
+
+    // 3b. Raw binary/text directory -> `auto` enables streaming zstd.
+    let auto_compress_key = "soldr/1500/1/auto-compress.tar";
+    let auto_outcome = up_client
+        .handoff_paths_streaming_with_compression(
+            Some(&daemon_url),
+            auto_compress_key,
+            Some(&dist_dir),
+            &[dist_dir.join("package")],
+            Some(600),
+            false,
+            UploadPriority::Normal,
+            CompressionMode::Auto,
+            DEFAULT_ZSTD_LEVEL,
+        )
+        .await
+        .unwrap();
+    let (auto_job_id, auto_wire_size) = match auto_outcome {
+        HandoffOutcome::Daemon(r) => (r.job_id, r.size_bytes),
+        other => panic!("expected Daemon handoff, got {other:?}"),
+    };
+    assert!(auto_wire_size * 10 < raw_wire_size);
+    for _ in 0..80 {
+        if dstate_check
+            .jobs
+            .read()
+            .await
+            .get(&auto_job_id)
+            .map(|j| j.status)
+            == Some(JobStatus::Completed)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let stored_auto = live_store.get_bytes(auto_compress_key).unwrap();
+    assert!(
+        stored_auto.starts_with(&ZSTD_MAGIC),
+        "CompressionMode::Auto must engage streaming zstd for uncompressed binary/text directories"
+    );
+    let out_auto = tmp.path().join("out-auto");
+    dl_client
+        .fetch_extract(auto_compress_key, &out_auto, FetchOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(out_auto.join("package/soldr")).unwrap(),
+        bin_bytes
+    );
+    assert_eq!(
+        std::fs::read(out_auto.join("package/sub/config.json")).unwrap(),
+        cfg_bytes
     );
 }

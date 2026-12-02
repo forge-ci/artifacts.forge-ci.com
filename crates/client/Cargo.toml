@@ -29,6 +29,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 forge-artifacts-server = { path = "../server" }

@@ -64,6 +64,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         presign_ttl_secs: env_u64("PRESIGN_TTL_SECS", 900),
         r2_commit_retries: env_u64("R2_COMMIT_RETRIES", 3) as usize,
         r2_commit_retry_backoff: Duration::from_millis(500),
+        r2_part_size: env_u64("R2_MULTIPART_PART_SIZE", 8 * 1024 * 1024),
+        r2_max_concurrent_parts: env_u64("R2_MAX_CONCURRENT_PARTS", 3) as usize,
+        direct_r2_min_bytes: env_u64("DIRECT_R2_MIN_BYTES", 8 * 1024 * 1024),
     };
 
     let janitor_cfg = JanitorConfig {

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use chrono::{DateTime, Utc};
 use futures::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -15,19 +15,164 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::{watch, RwLock};
+use tokio::sync::{watch, RwLock, Semaphore};
+use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::protocol::{
     clamp_ttl, validate_artifact_key, validate_sha256_hex, ArtifactPhase, ByteRange,
+    DirectR2CompleteRequest, DirectR2InitRequest, DirectR2InitResponse, DirectR2PartUrl,
     UploadChunkResponse, UploadCompleteResponse, DEFAULT_TTL_SECS, MAX_TTL_SECS,
 };
-use crate::r2::{ObjectStore, StoreError};
+use crate::r2::{ObjectStore, StoreError, MULTIPART_PART_SIZE};
 use crate::telemetry::ServiceStats;
 
 /// Size of disk read chunks streamed to HTTP downloaders (64 KiB).
 pub const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+
+/// Chunk size used when reading newly contiguous spool bytes for gap-closing SHA-256 hashing.
+const HASH_READ_CHUNK_SIZE: usize = 256 * 1024;
+
+/// Coalesce incoming HTTP body frames up to 256 KiB per positional `pwrite` batch
+/// (after the initial 512 KiB prefix, which flushes every frame immediately for minimal TTFB).
+const PWRITE_COALESCE_BYTES: usize = 256 * 1024;
+const IMMEDIATE_FLUSH_PREFIX_BYTES: u64 = 512 * 1024;
+
+/// Maximum number of S3/R2 multipart upload parts permitted by the S3 protocol.
+const MAX_S3_MULTIPART_PARTS: u64 = 10_000;
+
+/// Disjoint, coalesced half-open byte intervals `[start, end)` received for a chunked upload.
+#[derive(Debug, Default, Clone)]
+pub struct IntervalSet {
+    intervals: BTreeMap<u64, u64>,
+}
+
+impl IntervalSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return the uncovered sub-ranges of `[start, end)` not yet present in this set.
+    pub fn uncovered_subranges(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
+        if start >= end {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut cursor = start;
+        let scan_start = match self.intervals.range(..=start).next_back() {
+            Some((&k, &v)) if v > start => k,
+            _ => start,
+        };
+        for (&k, &v) in self.intervals.range(scan_start..) {
+            if k >= end {
+                break;
+            }
+            if k > cursor {
+                out.push((cursor, k.min(end)));
+            }
+            if v > cursor {
+                cursor = v;
+            }
+            if cursor >= end {
+                break;
+            }
+        }
+        if cursor < end {
+            out.push((cursor, end));
+        }
+        out
+    }
+
+    /// Returns `true` if `[start, end)` is non-empty and already completely covered.
+    pub fn contains_range(&self, start: u64, end: u64) -> bool {
+        if start >= end {
+            return false;
+        }
+        matches!(
+            self.intervals.range(..=start).next_back(),
+            Some((_, &iv_end)) if iv_end >= end
+        )
+    }
+
+    /// Insert `[start, end)`, merging any overlapping or adjacent intervals.
+    /// Returns the number of newly covered bytes.
+    pub fn insert(&mut self, start: u64, end: u64) -> u64 {
+        if start >= end {
+            return 0;
+        }
+        let scan_start = match self.intervals.range(..=start).next_back() {
+            Some((&k, &v)) if v >= start => k,
+            _ => start,
+        };
+        let mut m_start = start;
+        let mut m_end = end;
+        let mut covered_existing = 0u64;
+        let mut to_remove = Vec::new();
+
+        for (&k, &v) in self.intervals.range(scan_start..) {
+            if k > m_end {
+                break;
+            }
+            let ov_s = k.max(start);
+            let ov_e = v.min(end);
+            if ov_e > ov_s {
+                covered_existing += ov_e - ov_s;
+            }
+            m_start = m_start.min(k);
+            m_end = m_end.max(v);
+            to_remove.push(k);
+        }
+        for k in to_remove {
+            self.intervals.remove(&k);
+        }
+        self.intervals.insert(m_start, m_end);
+        (end - start) - covered_existing
+    }
+
+    /// Length of the contiguous received prefix `[0, contiguous_bytes)`.
+    pub fn contiguous_bytes(&self) -> u64 {
+        self.intervals.get(&0).copied().unwrap_or(0)
+    }
+
+    /// Highest byte offset received so far (0 if empty).
+    pub fn max_end(&self) -> u64 {
+        self.intervals.values().next_back().copied().unwrap_or(0)
+    }
+
+    /// True if any gaps exist before `max_end()` (including a missing prefix starting at 0).
+    pub fn has_gaps(&self) -> bool {
+        self.contiguous_bytes() != self.max_end()
+    }
+}
+
+#[cfg(unix)]
+fn write_all_at_file(file: &std::fs::File, buf: &[u8], offset: u64) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(buf, offset)
+}
+
+#[cfg(not(unix))]
+fn write_all_at_file(file: &std::fs::File, buf: &[u8], offset: u64) -> io::Result<()> {
+    use std::io::{Seek, Write};
+    let mut f = file.try_clone()?;
+    f.seek(io::SeekFrom::Start(offset))?;
+    f.write_all(buf)
+}
+
+#[cfg(unix)]
+fn read_exact_at_file(file: &std::fs::File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(not(unix))]
+fn read_exact_at_file(file: &std::fs::File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    use std::io::{Read, Seek};
+    let mut f = file.try_clone()?;
+    f.seek(io::SeekFrom::Start(offset))?;
+    f.read_exact(buf)
+}
 
 #[derive(Debug, Error)]
 pub enum SpoolError {
@@ -78,6 +223,12 @@ pub struct RegistryConfig {
     pub presign_ttl_secs: u64,
     pub r2_commit_retries: usize,
     pub r2_commit_retry_backoff: Duration,
+    /// Part size for stream-through R2 multipart uploads and direct-to-R2 multipart (default 8 MiB).
+    pub r2_part_size: u64,
+    /// Maximum number of concurrent in-flight R2 `UploadPart` tasks per chunked upload (default 3).
+    pub r2_max_concurrent_parts: usize,
+    /// Minimum artifact size to use direct-to-R2 presigned multipart upload (default 8 MiB).
+    pub direct_r2_min_bytes: u64,
 }
 
 impl Default for RegistryConfig {
@@ -95,6 +246,9 @@ impl Default for RegistryConfig {
             presign_ttl_secs: 900,
             r2_commit_retries: 3,
             r2_commit_retry_backoff: Duration::from_millis(500),
+            r2_part_size: MULTIPART_PART_SIZE as u64,
+            r2_max_concurrent_parts: 3,
+            direct_r2_min_bytes: MULTIPART_PART_SIZE as u64,
         }
     }
 }
@@ -116,6 +270,7 @@ pub struct EntryState {
     pub content_type: String,
     pub expected_size: Option<u64>,
     pub expected_sha256: Option<String>,
+    /// Contiguous verified prefix `[0, written_bytes)` readable by live stream downloaders.
     pub written_bytes: u64,
     pub final_size: Option<u64>,
     pub sha256: Option<String>,
@@ -127,16 +282,70 @@ pub struct EntryState {
     pub spool_present: bool,
     /// Whether this upload session uses multi-request chunked endpoints (`POST /v1/upload-chunk`).
     pub is_chunked: bool,
+    /// Whether this upload session uploads directly to R2 via presigned multipart URLs.
+    pub is_direct_r2: bool,
+    /// Active R2 multipart upload ID if stream-through or direct-to-R2 multipart is in progress.
+    pub r2_multipart_upload_id: Option<String>,
     /// Lease reservations acquired via `POST /lease` before `GET /stream` attaches.
     pub reservations: HashMap<String, Instant>,
 }
 
-/// Active file handle and rolling SHA-256 hasher for multi-request chunked uploads
+/// Stream-through R2 multipart upload tracker owned by an active `ChunkedWriter`.
+pub struct StreamMultipartState {
+    pub r2_upload_id: Option<String>,
+    pub dispatched_bytes: u64,
+    pub next_part_number: u32,
+    pub semaphore: Arc<Semaphore>,
+    pub in_flight: JoinSet<Result<(u32, String), StoreError>>,
+    pub completed_parts: Vec<(u32, String)>,
+    pub failed_error: Option<StoreError>,
+}
+
+impl StreamMultipartState {
+    pub fn new(max_concurrent_parts: usize) -> Self {
+        Self {
+            r2_upload_id: None,
+            dispatched_bytes: 0,
+            next_part_number: 1,
+            semaphore: Arc::new(Semaphore::new(max_concurrent_parts.max(1))),
+            in_flight: JoinSet::new(),
+            completed_parts: Vec::new(),
+            failed_error: None,
+        }
+    }
+
+    /// Non-blocking harvest of any already-finished background `UploadPart` tasks.
+    pub fn harvest_ready(&mut self) {
+        while let Some(res) = self.in_flight.try_join_next() {
+            match res {
+                Ok(Ok(part)) => self.completed_parts.push(part),
+                Ok(Err(err)) => {
+                    if self.failed_error.is_none() {
+                        self.failed_error = Some(err);
+                    }
+                }
+                Err(join_err) => {
+                    if self.failed_error.is_none() {
+                        self.failed_error = Some(StoreError::Http(format!(
+                            "R2 upload_part task failed: {join_err}"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Active positional file handle, received interval tracker, rolling SHA-256 hasher,
+/// and stream-through R2 multipart state for multi-request chunked uploads
 /// (`POST /v1/upload-chunk/{key}` + `POST /v1/upload-complete/{key}`).
 pub struct ChunkedWriter {
     pub upload_id: String,
-    pub file: File,
+    pub file: Arc<std::fs::File>,
+    pub intervals: IntervalSet,
+    pub hashed_bytes: u64,
     pub hasher: Sha256,
+    pub mp: StreamMultipartState,
 }
 
 pub struct ArtifactEntry {
@@ -148,6 +357,7 @@ pub struct ArtifactEntry {
     pub progress_tx: watch::Sender<UploadProgress>,
     pub active_stream_leases: AtomicUsize,
     pub spool_unlinked: AtomicBool,
+    pub store: Arc<dyn ObjectStore>,
     pub metrics: Arc<ArtifactMetrics>,
     pub stats: Arc<ServiceStats>,
 }
@@ -209,29 +419,33 @@ impl ArtifactEntry {
         false
     }
 
-    /// Mark the entry as `Failed` (if not already `Ready` or `Failed`), waking all stalled readers.
-    pub fn mark_failed(&self, reason: impl Into<String>) {
-        let reason = reason.into();
-        let changed = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(st.phase, ArtifactPhase::Ready | ArtifactPhase::Failed) {
-                false
-            } else {
-                st.phase = ArtifactPhase::Failed;
-                st.error = Some(reason.clone());
-                st.last_activity = Instant::now();
-                let prog = UploadProgress {
-                    phase: ArtifactPhase::Failed,
-                    written_bytes: st.written_bytes,
-                    expected_size: st.expected_size,
-                    final_size: None,
-                    sha256: None,
-                    error: Some(reason.clone()),
-                };
-                let _ = self.progress_tx.send_replace(prog);
-                true
-            }
+    /// Internal helper: transition entry to `Failed`, wake readers, and return any in-progress
+    /// R2 multipart `upload_id` that must be aborted.
+    fn transition_failed(&self, reason: String) -> (bool, Option<String>) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let r2_mp = st.r2_multipart_upload_id.take();
+        if matches!(st.phase, ArtifactPhase::Ready | ArtifactPhase::Failed) {
+            return (false, r2_mp);
+        }
+        st.phase = ArtifactPhase::Failed;
+        st.error = Some(reason.clone());
+        st.last_activity = Instant::now();
+        let prog = UploadProgress {
+            phase: ArtifactPhase::Failed,
+            written_bytes: st.written_bytes,
+            expected_size: st.expected_size,
+            final_size: None,
+            sha256: None,
+            error: Some(reason),
         };
+        let _ = self.progress_tx.send_replace(prog);
+        (true, r2_mp)
+    }
+
+    /// Mark the entry as `Failed` (if not already `Ready` or `Failed`), waking all stalled readers,
+    /// and asynchronously aborting any in-progress R2 multipart upload.
+    pub fn mark_failed(&self, reason: impl Into<String>) {
+        let (changed, r2_mp) = self.transition_failed(reason.into());
         if changed {
             if let Ok(mut w) = self.chunked_writer.try_lock() {
                 *w = None;
@@ -239,6 +453,38 @@ impl ArtifactEntry {
             self.metrics.uploads_failed.fetch_add(1, Ordering::Relaxed);
             self.stats.uploads_failed.fetch_add(1, Ordering::Relaxed);
             self.maybe_unlink_spool();
+        }
+        if let Some(r2_uid) = r2_mp {
+            let store = self.store.clone();
+            let key = self.key.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    if let Err(e) = store.abort_multipart_upload(&key, &r2_uid).await {
+                        warn!(key = %key, upload_id = %r2_uid, error = %e, "failed to abort R2 multipart upload on failure");
+                    }
+                });
+            }
+        }
+    }
+
+    /// Async counterpart to `mark_failed` that drops any active `ChunkedWriter` (canceling in-flight
+    /// R2 part uploads) and deterministically awaits `abort_multipart_upload` before returning.
+    /// Caller MUST NOT hold `self.chunked_writer` when calling this method.
+    pub async fn mark_failed_and_abort(&self, reason: impl Into<String>) {
+        let (changed, r2_mp) = self.transition_failed(reason.into());
+        {
+            let mut w = self.chunked_writer.lock().await;
+            *w = None;
+        }
+        if changed {
+            self.metrics.uploads_failed.fetch_add(1, Ordering::Relaxed);
+            self.stats.uploads_failed.fetch_add(1, Ordering::Relaxed);
+            self.maybe_unlink_spool();
+        }
+        if let Some(r2_uid) = r2_mp {
+            if let Err(e) = self.store.abort_multipart_upload(&self.key, &r2_uid).await {
+                warn!(key = %self.key, upload_id = %r2_uid, error = %e, "failed to abort R2 multipart upload");
+            }
         }
     }
 }
@@ -511,12 +757,15 @@ impl ArtifactRegistry {
                 r2_committed: false,
                 spool_present: false,
                 is_chunked: false,
+                is_direct_r2: false,
+                r2_multipart_upload_id: None,
                 reservations: HashMap::new(),
             }),
             chunked_writer: tokio::sync::Mutex::new(None),
             progress_tx,
             active_stream_leases: AtomicUsize::new(0),
             spool_unlinked: AtomicBool::new(false),
+            store: self.store.clone(),
             metrics: self.metrics.clone(),
             stats: self.stats.clone(),
         });
@@ -578,6 +827,7 @@ impl ArtifactRegistry {
                         st.phase = ArtifactPhase::Uploading;
                         st.spool_present = true;
                         st.is_chunked = false;
+                        st.is_direct_r2 = false;
                         st.last_activity = Instant::now();
                         let prog = UploadProgress {
                             phase: ArtifactPhase::Uploading,
@@ -687,12 +937,15 @@ impl ArtifactRegistry {
                 r2_committed: false,
                 spool_present: !is_chunked,
                 is_chunked,
+                is_direct_r2: false,
+                r2_multipart_upload_id: None,
                 reservations: HashMap::new(),
             }),
             chunked_writer: tokio::sync::Mutex::new(None),
             progress_tx,
             active_stream_leases: AtomicUsize::new(0),
             spool_unlinked: AtomicBool::new(false),
+            store: self.store.clone(),
             metrics: self.metrics.clone(),
             stats: self.stats.clone(),
         })
@@ -902,11 +1155,183 @@ impl ArtifactRegistry {
         }
     }
 
+    async fn create_multipart_with_retry(
+        &self,
+        key: &str,
+        content_type: &str,
+        sha256: Option<&str>,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<String, StoreError> {
+        let mut last_err = None;
+        for attempt in 0..=self.config.r2_commit_retries {
+            if attempt > 0 {
+                let shift = (attempt - 1).min(4) as u32;
+                tokio::time::sleep(self.config.r2_commit_retry_backoff * (1u32 << shift)).await;
+            }
+            match self
+                .store
+                .create_multipart_upload(key, content_type, sha256, expires_at)
+                .await
+            {
+                Ok(uid) => return Ok(uid),
+                Err(e) => {
+                    self.stats.r2_commit_errors.fetch_add(1, Ordering::Relaxed);
+                    warn!(key, attempt, error = %e, "R2 create_multipart_upload attempt failed");
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.expect("at least one attempt"))
+    }
+
+    async fn complete_multipart_with_retry(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: &[(u32, String)],
+    ) -> Result<(), StoreError> {
+        let mut last_err = None;
+        for attempt in 0..=self.config.r2_commit_retries {
+            if attempt > 0 {
+                let shift = (attempt - 1).min(4) as u32;
+                tokio::time::sleep(self.config.r2_commit_retry_backoff * (1u32 << shift)).await;
+            }
+            match self
+                .store
+                .complete_multipart_upload(key, upload_id, parts.to_vec())
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    self.stats.r2_commit_errors.fetch_add(1, Ordering::Relaxed);
+                    warn!(key, upload_id, attempt, error = %e, "R2 complete_multipart_upload attempt failed");
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.expect("at least one attempt"))
+    }
+
+    /// Lazily start R2 multipart upload once `contiguous_bytes >= r2_part_size` and spawn
+    /// bounded concurrent `UploadPart` tasks for every newly available full `r2_part_size` slice.
+    async fn maybe_dispatch_r2_parts(
+        &self,
+        entry: &Arc<ArtifactEntry>,
+        writer: &mut ChunkedWriter,
+        contiguous_bytes: u64,
+    ) {
+        writer.mp.harvest_ready();
+        let part_size = self.config.r2_part_size.max(1);
+        if writer.mp.failed_error.is_some() {
+            return;
+        }
+        if contiguous_bytes.saturating_sub(writer.mp.dispatched_bytes) < part_size {
+            return;
+        }
+
+        if writer.mp.r2_upload_id.is_none() {
+            let (content_type, expected_sha, expires_at) = {
+                let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.phase == ArtifactPhase::Failed {
+                    return;
+                }
+                (
+                    st.content_type.clone(),
+                    st.expected_sha256.clone(),
+                    st.expires_at,
+                )
+            };
+            match self
+                .create_multipart_with_retry(
+                    &entry.key,
+                    &content_type,
+                    expected_sha.as_deref(),
+                    Some(expires_at),
+                )
+                .await
+            {
+                Ok(r2_uid) => {
+                    let failed_while_creating = {
+                        let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.phase == ArtifactPhase::Failed {
+                            true
+                        } else {
+                            st.r2_multipart_upload_id = Some(r2_uid.clone());
+                            false
+                        }
+                    };
+                    if failed_while_creating {
+                        let _ = self.store.abort_multipart_upload(&entry.key, &r2_uid).await;
+                        return;
+                    }
+                    writer.mp.r2_upload_id = Some(r2_uid);
+                }
+                Err(err) => {
+                    writer.mp.failed_error = Some(err);
+                    return;
+                }
+            }
+        }
+
+        let Some(r2_uid) = writer.mp.r2_upload_id.clone() else {
+            return;
+        };
+
+        while contiguous_bytes.saturating_sub(writer.mp.dispatched_bytes) >= part_size {
+            let part_offset = writer.mp.dispatched_bytes;
+            let part_len = part_size;
+            let part_number = writer.mp.next_part_number;
+            writer.mp.dispatched_bytes += part_len;
+            writer.mp.next_part_number += 1;
+
+            let sem = writer.mp.semaphore.clone();
+            let file = writer.file.clone();
+            let store = self.store.clone();
+            let stats = self.stats.clone();
+            let key = entry.key.clone();
+            let upload_id = r2_uid.clone();
+            let retries = self.config.r2_commit_retries;
+            let backoff = self.config.r2_commit_retry_backoff;
+
+            writer.mp.in_flight.spawn(async move {
+                let _permit = sem
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| StoreError::Http("multipart semaphore closed".into()))?;
+                let data = tokio::task::spawn_blocking(move || -> io::Result<Bytes> {
+                    let mut buf = vec![0u8; part_len as usize];
+                    read_exact_at_file(&file, &mut buf, part_offset)?;
+                    Ok(Bytes::from(buf))
+                })
+                .await
+                .map_err(|e| StoreError::Http(format!("spool part read task panicked: {e}")))?
+                .map_err(StoreError::Io)?;
+
+                let etag = upload_part_with_retry(
+                    &store,
+                    &stats,
+                    &key,
+                    &upload_id,
+                    part_number,
+                    data,
+                    retries,
+                    backoff,
+                )
+                .await?;
+                Ok((part_number, etag))
+            });
+        }
+    }
+
     fn mark_entry_ready(&self, entry: &Arc<ArtifactEntry>, total_bytes: u64, digest_hex: &str) {
         {
             let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
             st.phase = ArtifactPhase::Ready;
             st.r2_committed = true;
+            st.r2_multipart_upload_id = None;
+            st.written_bytes = total_bytes;
+            st.final_size = Some(total_bytes);
+            st.sha256 = Some(digest_hex.to_string());
             st.last_activity = Instant::now();
             let prog = UploadProgress {
                 phase: ArtifactPhase::Ready,
@@ -937,13 +1362,10 @@ impl ArtifactRegistry {
             .await
     }
 
-    /// Stream an HTTP chunk body into a multi-request streaming upload (`POST /v1/upload-chunk/{key}`).
-    /// - On `offset == 0`, transitions `Pending -> Uploading` (or creates a new entry if `upload_id` is absent),
-    ///   opens the spool file lazily under the entry's chunked writer lock, and increments `uploads_started` once.
-    /// - On `offset == written_bytes`, streams each frame directly to the spool file, updates rolling SHA-256,
-    ///   enforces `max_artifact_bytes` (`413` + fail + unlink), updates `last_activity`, and notifies stalled readers immediately.
-    /// - On `offset < written_bytes && offset + chunk_len <= written_bytes`, drains without duplicating and returns `deduplicated: true`.
-    /// - On gaps (`offset > written_bytes`) or partially overlapping unaligned retries, returns `OffsetMismatch` (`409 Conflict`).
+    /// Stream an HTTP chunk body into a multi-request streaming upload (`POST /v1/upload-chunk/{key}`)
+    /// with lock-free concurrent positional `pwrite` (`FileExt::write_all_at`), interval merging,
+    /// contiguous-prefix watermark (`written_bytes = contiguous_bytes`), gap-closing rolling SHA-256,
+    /// and stream-through R2 multipart part dispatch.
     pub async fn upload_chunk_stream<S, E>(
         &self,
         params: ChunkUploadParams<'_>,
@@ -962,6 +1384,11 @@ impl ArtifactRegistry {
                     max_bytes: self.config.max_artifact_bytes,
                 });
             }
+        }
+        if params.offset > self.config.max_artifact_bytes {
+            return Err(SpoolError::PayloadTooLarge {
+                max_bytes: self.config.max_artifact_bytes,
+            });
         }
         let norm_sha = match params.expected_sha256 {
             Some(s) if !s.trim().is_empty() => {
@@ -992,12 +1419,6 @@ impl ArtifactRegistry {
                                 )));
                             }
                         }
-                        if params.offset != 0 {
-                            return Err(SpoolError::OffsetMismatch {
-                                expected_offset: 0,
-                                got_offset: params.offset,
-                            });
-                        }
                         if params.expected_size.is_some() {
                             st.expected_size = params.expected_size;
                         }
@@ -1009,6 +1430,7 @@ impl ArtifactRegistry {
                         }
                         st.phase = ArtifactPhase::Uploading;
                         st.is_chunked = true;
+                        st.is_direct_r2 = false;
                         st.last_activity = Instant::now();
                         let prog = UploadProgress {
                             phase: ArtifactPhase::Uploading,
@@ -1030,7 +1452,7 @@ impl ArtifactRegistry {
                                 )));
                             }
                         }
-                        if !st.is_chunked {
+                        if !st.is_chunked || st.is_direct_r2 {
                             return Err(SpoolError::Conflict(format!(
                                 "active upload for {key} is not a chunked session"
                             )));
@@ -1103,141 +1525,114 @@ impl ArtifactRegistry {
             }
         };
 
-        // 2. Serialize all chunk writes & completion on this entry via `chunked_writer`.
-        let mut writer_guard = entry.chunked_writer.lock().await;
-
-        // 3. Re-check phase & offset under `writer_guard`.
-        enum LockedState {
-            Active {
-                written_bytes: u64,
-                upload_id: String,
-            },
-            AlreadyFinished {
-                written_bytes: u64,
-                upload_id: String,
-            },
-        }
-
-        let locked_state = {
-            let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-            match st.phase {
+        // 2. Lazily initialize the spool file & `ChunkedWriter` once under a brief lock, then
+        //    release the lock so concurrent chunks execute `pwrite` in parallel!
+        let (file, upload_id) = {
+            let mut writer_guard = entry.chunked_writer.lock().await;
+            let (phase, uid, written_bytes, err_msg, is_chunked) = {
+                let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    st.phase,
+                    st.upload_id.clone(),
+                    st.written_bytes,
+                    st.error.clone(),
+                    st.is_chunked && !st.is_direct_r2,
+                )
+            };
+            match phase {
                 ArtifactPhase::Failed => {
                     *writer_guard = None;
                     return Err(SpoolError::UploadFailed(
-                        st.error.clone().unwrap_or_else(|| "upload failed".into()),
+                        err_msg.unwrap_or_else(|| "upload failed".into()),
                     ));
                 }
                 ArtifactPhase::Committing | ArtifactPhase::Ready => {
-                    if params.offset > st.written_bytes {
-                        return Err(SpoolError::Conflict(key));
+                    drop(writer_guard);
+                    let drained = self.drain_chunk_len(&mut stream, frame_timeout).await?;
+                    if params.offset.saturating_add(drained) <= written_bytes {
+                        return Ok(UploadChunkResponse {
+                            key,
+                            upload_id: uid,
+                            written_bytes,
+                            deduplicated: true,
+                        });
                     }
-                    LockedState::AlreadyFinished {
-                        written_bytes: st.written_bytes,
-                        upload_id: st.upload_id.clone(),
-                    }
+                    return Err(SpoolError::Conflict(key));
                 }
                 ArtifactPhase::Pending | ArtifactPhase::Uploading => {
-                    if !st.is_chunked {
+                    if !is_chunked {
                         return Err(SpoolError::Conflict(format!(
                             "active upload for {key} is not a chunked session"
                         )));
                     }
-                    LockedState::Active {
-                        written_bytes: st.written_bytes,
-                        upload_id: st.upload_id.clone(),
-                    }
                 }
             }
-        };
 
-        let (written_bytes, upload_id) = match locked_state {
-            LockedState::Active {
-                written_bytes,
-                upload_id,
-            } => (written_bytes, upload_id),
-            LockedState::AlreadyFinished {
-                written_bytes,
-                upload_id,
-            } => {
-                drop(writer_guard);
-                let drained = self.drain_chunk_len(&mut stream, frame_timeout).await?;
-                if params.offset.saturating_add(drained) <= written_bytes {
-                    return Ok(UploadChunkResponse {
-                        key,
-                        upload_id,
-                        written_bytes,
-                        deduplicated: true,
-                    });
-                }
-                return Err(SpoolError::Conflict(key));
-            }
-        };
-
-        if params.offset > written_bytes {
-            return Err(SpoolError::OffsetMismatch {
-                expected_offset: written_bytes,
-                got_offset: params.offset,
-            });
-        }
-        if params.offset < written_bytes {
-            // Release lock while draining duplicate retry body so concurrent calls aren't blocked.
-            drop(writer_guard);
-            let chunk_len = self.drain_chunk_len(&mut stream, frame_timeout).await?;
-            if params.offset.saturating_add(chunk_len) <= written_bytes {
-                return Ok(UploadChunkResponse {
-                    key,
-                    upload_id,
-                    written_bytes,
-                    deduplicated: true,
-                });
-            }
-            return Err(SpoolError::OffsetMismatch {
-                expected_offset: written_bytes,
-                got_offset: params.offset,
-            });
-        }
-
-        // 4. Lazily initialize the spool file & rolling hasher exactly once at offset 0.
-        if writer_guard.is_none() {
-            if written_bytes != 0 {
-                return Err(SpoolError::Conflict(format!(
-                    "chunked writer missing at non-zero offset for {key}"
-                )));
-            }
-            let file = match OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&entry.spool_path)
+            if writer_guard.is_none() {
+                let spool_path = entry.spool_path.clone();
+                let std_file = match tokio::task::spawn_blocking(move || {
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .truncate(true)
+                        .read(true)
+                        .write(true)
+                        .open(&spool_path)
+                })
                 .await
-            {
-                Ok(f) => f,
-                Err(e) => {
-                    drop(writer_guard);
-                    entry.mark_failed(format!("failed to create spool file: {e}"));
-                    return Err(SpoolError::Io(e));
+                {
+                    Ok(Ok(f)) => Arc::new(f),
+                    Ok(Err(e)) => {
+                        drop(writer_guard);
+                        entry
+                            .mark_failed_and_abort(format!("failed to create spool file: {e}"))
+                            .await;
+                        return Err(SpoolError::Io(e));
+                    }
+                    Err(e) => {
+                        drop(writer_guard);
+                        entry
+                            .mark_failed_and_abort(format!("spool open task failed: {e}"))
+                            .await;
+                        return Err(SpoolError::Io(io::Error::other(e.to_string())));
+                    }
+                };
+                {
+                    let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.phase == ArtifactPhase::Failed {
+                        return Err(SpoolError::UploadFailed(
+                            st.error.clone().unwrap_or_else(|| "upload failed".into()),
+                        ));
+                    }
+                    st.spool_present = true;
                 }
-            };
-            {
-                let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-                if st.phase == ArtifactPhase::Failed {
-                    return Err(SpoolError::UploadFailed(
-                        st.error.clone().unwrap_or_else(|| "upload failed".into()),
-                    ));
-                }
-                st.spool_present = true;
+                *writer_guard = Some(ChunkedWriter {
+                    upload_id: uid.clone(),
+                    file: std_file,
+                    intervals: IntervalSet::new(),
+                    hashed_bytes: 0,
+                    hasher: Sha256::new(),
+                    mp: StreamMultipartState::new(self.config.r2_max_concurrent_parts),
+                });
+                self.metrics.uploads_started.fetch_add(1, Ordering::Relaxed);
+                self.stats.uploads_started.fetch_add(1, Ordering::Relaxed);
             }
-            *writer_guard = Some(ChunkedWriter {
-                upload_id: upload_id.clone(),
-                file,
-                hasher: Sha256::new(),
-            });
-            self.metrics.uploads_started.fetch_add(1, Ordering::Relaxed);
-            self.stats.uploads_started.fetch_add(1, Ordering::Relaxed);
-        }
 
-        // 5. Stream frames directly to the spool file, updating rolling SHA-256 and waking readers live.
-        let mut current_written = written_bytes;
+            let f = writer_guard
+                .as_ref()
+                .expect("chunked writer initialized")
+                .file
+                .clone();
+            (f, uid)
+        };
+
+        // 3. Stream frames concurrently with lock-free positional `pwrite`, coalescing tiny TCP
+        //    frames up to 256 KiB (while flushing immediately within the first 512 KiB for minimal
+        //    cut-through time-to-first-byte) before advancing `contiguous_bytes`, SHA-256, and R2 parts.
+        let mut batch_offset = params.offset;
+        let mut pending = BytesMut::new();
+        let mut chunk_total_bytes = 0u64;
+        let mut newly_covered_total = 0u64;
+
         loop {
             let next_frame = tokio::time::timeout(frame_timeout, stream.next()).await;
             match next_frame {
@@ -1246,107 +1641,280 @@ impl ArtifactRegistry {
                         continue;
                     }
                     let frame_len = frame.len() as u64;
-                    if current_written.saturating_add(frame_len) > self.config.max_artifact_bytes {
-                        *writer_guard = None;
-                        drop(writer_guard);
-                        entry.mark_failed("artifact exceeded max_artifact_bytes");
+                    let Some(next_end) = batch_offset
+                        .checked_add(pending.len() as u64)
+                        .and_then(|v| v.checked_add(frame_len))
+                    else {
+                        entry
+                            .mark_failed_and_abort("artifact exceeded max_artifact_bytes")
+                            .await;
+                        return Err(SpoolError::PayloadTooLarge {
+                            max_bytes: self.config.max_artifact_bytes,
+                        });
+                    };
+                    if next_end > self.config.max_artifact_bytes {
+                        entry
+                            .mark_failed_and_abort("artifact exceeded max_artifact_bytes")
+                            .await;
                         return Err(SpoolError::PayloadTooLarge {
                             max_bytes: self.config.max_artifact_bytes,
                         });
                     }
+                    chunk_total_bytes += frame_len;
+
+                    // Fast zero-copy path when flushing a single frame immediately.
+                    if pending.is_empty()
+                        && (batch_offset < IMMEDIATE_FLUSH_PREFIX_BYTES
+                            || frame.len() >= PWRITE_COALESCE_BYTES)
                     {
-                        let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-                        if st.phase == ArtifactPhase::Failed {
-                            *writer_guard = None;
-                            return Err(SpoolError::UploadFailed(
-                                st.error.clone().unwrap_or_else(|| "upload failed".into()),
-                            ));
+                        newly_covered_total += self
+                            .commit_pwrite_slice(&entry, &file, &key, batch_offset, frame)
+                            .await?;
+                        batch_offset += frame_len;
+                    } else {
+                        pending.extend_from_slice(&frame);
+                        if batch_offset < IMMEDIATE_FLUSH_PREFIX_BYTES
+                            || pending.len() >= PWRITE_COALESCE_BYTES
+                        {
+                            let batch = pending.split().freeze();
+                            let batch_len = batch.len() as u64;
+                            newly_covered_total += self
+                                .commit_pwrite_slice(&entry, &file, &key, batch_offset, batch)
+                                .await?;
+                            batch_offset += batch_len;
                         }
                     }
-
-                    let writer = writer_guard
-                        .as_mut()
-                        .expect("chunked writer initialized above");
-                    if let Err(e) = writer.file.write_all(&frame).await {
-                        *writer_guard = None;
-                        drop(writer_guard);
-                        entry.mark_failed(format!("spool write error: {e}"));
-                        return Err(SpoolError::Io(e));
-                    }
-                    if let Err(e) = writer.file.flush().await {
-                        *writer_guard = None;
-                        drop(writer_guard);
-                        entry.mark_failed(format!("spool flush error: {e}"));
-                        return Err(SpoolError::Io(e));
-                    }
-                    writer.hasher.update(&frame);
-                    self.metrics.add_spool_bytes(frame_len);
-                    self.stats
-                        .bytes_uploaded_total
-                        .fetch_add(frame_len, Ordering::Relaxed);
-
-                    current_written = {
-                        let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-                        if st.phase == ArtifactPhase::Failed {
-                            *writer_guard = None;
-                            return Err(SpoolError::UploadFailed(
-                                st.error.clone().unwrap_or_else(|| "upload failed".into()),
-                            ));
-                        }
-                        st.written_bytes += frame_len;
-                        st.last_activity = Instant::now();
-                        let prog = UploadProgress {
-                            phase: ArtifactPhase::Uploading,
-                            written_bytes: st.written_bytes,
-                            expected_size: st.expected_size,
-                            final_size: None,
-                            sha256: st.expected_sha256.clone(),
-                            error: None,
-                        };
-                        let _ = entry.progress_tx.send_replace(prog);
-                        st.written_bytes
-                    };
                 }
                 Ok(Some(Err(err))) => {
-                    // Keep session consistent and alive so the client can retry and re-sync via 409 expected_offset.
-                    warn!(key = %entry.key, offset = current_written, error = %err, "chunk HTTP body stream interrupted");
+                    warn!(key = %entry.key, offset = batch_offset, error = %err, "chunk HTTP body stream interrupted");
                     return Err(SpoolError::StreamInterrupted(err.to_string()));
                 }
                 Ok(None) => {
-                    // Clean end of chunk body. Touch `last_activity` and publish progress (covers 0-byte chunk too).
-                    let final_written = {
+                    if !pending.is_empty() {
+                        let batch = pending.split().freeze();
+                        newly_covered_total += self
+                            .commit_pwrite_slice(&entry, &file, &key, batch_offset, batch)
+                            .await?;
+                    }
+                    let final_contiguous = {
                         let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
                         if st.phase == ArtifactPhase::Failed {
-                            *writer_guard = None;
                             return Err(SpoolError::UploadFailed(
                                 st.error.clone().unwrap_or_else(|| "upload failed".into()),
                             ));
                         }
                         st.last_activity = Instant::now();
-                        let prog = UploadProgress {
-                            phase: ArtifactPhase::Uploading,
-                            written_bytes: st.written_bytes,
-                            expected_size: st.expected_size,
-                            final_size: None,
-                            sha256: st.expected_sha256.clone(),
-                            error: None,
-                        };
-                        let _ = entry.progress_tx.send_replace(prog);
+                        if st.phase == ArtifactPhase::Uploading {
+                            let prog = UploadProgress {
+                                phase: ArtifactPhase::Uploading,
+                                written_bytes: st.written_bytes,
+                                expected_size: st.expected_size,
+                                final_size: None,
+                                sha256: st.expected_sha256.clone(),
+                                error: None,
+                            };
+                            let _ = entry.progress_tx.send_replace(prog);
+                        }
                         st.written_bytes
+                    };
+                    let deduplicated = if chunk_total_bytes > 0 {
+                        newly_covered_total == 0
+                    } else {
+                        params.offset < final_contiguous
                     };
                     return Ok(UploadChunkResponse {
                         key,
                         upload_id,
-                        written_bytes: final_written,
-                        deduplicated: false,
+                        written_bytes: final_contiguous,
+                        deduplicated,
                     });
                 }
                 Err(_) => {
-                    warn!(key = %entry.key, offset = current_written, "timed out waiting for next frame of upload chunk");
+                    warn!(key = %entry.key, offset = batch_offset, "timed out waiting for next frame of upload chunk");
                     return Err(SpoolError::UploadStalled);
                 }
             }
         }
+    }
+
+    async fn commit_pwrite_slice(
+        &self,
+        entry: &Arc<ArtifactEntry>,
+        file: &Arc<std::fs::File>,
+        key: &str,
+        frame_offset: u64,
+        frame: Bytes,
+    ) -> Result<u64, SpoolError> {
+        let frame_end = frame_offset + frame.len() as u64;
+
+        // Determine which sub-ranges of `[frame_offset, frame_end)` are not yet on disk
+        // so we NEVER overwrite already-received/already-hashed bytes and skip disk I/O
+        // entirely for duplicate retries.
+        let uncovered = {
+            let writer_guard = entry.chunked_writer.lock().await;
+            let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.phase == ArtifactPhase::Failed {
+                return Err(SpoolError::UploadFailed(
+                    st.error.clone().unwrap_or_else(|| "upload failed".into()),
+                ));
+            }
+            if matches!(st.phase, ArtifactPhase::Committing | ArtifactPhase::Ready) {
+                if frame_end <= st.written_bytes {
+                    Vec::new()
+                } else {
+                    return Err(SpoolError::Conflict(key.to_string()));
+                }
+            } else {
+                match writer_guard.as_ref() {
+                    Some(w) => w.intervals.uncovered_subranges(frame_offset, frame_end),
+                    None => {
+                        return Err(SpoolError::Conflict(format!(
+                            "chunked writer closed for {key}"
+                        )));
+                    }
+                }
+            }
+        };
+
+        if uncovered.is_empty() {
+            return Ok(0);
+        }
+
+        // Lock-free positional `pwrite` in blocking pool for each uncovered sub-slice.
+        for &(sub_start, sub_end) in &uncovered {
+            let rel_s = (sub_start - frame_offset) as usize;
+            let rel_e = (sub_end - frame_offset) as usize;
+            let sub_bytes = frame.slice(rel_s..rel_e);
+            let f = file.clone();
+            match tokio::task::spawn_blocking(move || write_all_at_file(&f, &sub_bytes, sub_start))
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    entry
+                        .mark_failed_and_abort(format!("spool pwrite error: {e}"))
+                        .await;
+                    return Err(SpoolError::Io(e));
+                }
+                Err(e) => {
+                    entry
+                        .mark_failed_and_abort(format!("spool pwrite task failed: {e}"))
+                        .await;
+                    return Err(SpoolError::Io(io::Error::other(e.to_string())));
+                }
+            }
+        }
+
+        // Brief critical section: merge intervals, advance rolling SHA-256 up to
+        // `contiguous_bytes`, wake readers, and dispatch ready R2 multipart parts.
+        let mut writer_guard = entry.chunked_writer.lock().await;
+        {
+            let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.phase == ArtifactPhase::Failed {
+                *writer_guard = None;
+                return Err(SpoolError::UploadFailed(
+                    st.error.clone().unwrap_or_else(|| "upload failed".into()),
+                ));
+            }
+        }
+        let Some(writer) = writer_guard.as_mut() else {
+            return Err(SpoolError::Conflict(format!(
+                "chunked writer closed for {key}"
+            )));
+        };
+
+        let mut frame_newly_covered = 0u64;
+        for &(sub_start, sub_end) in &uncovered {
+            frame_newly_covered += writer.intervals.insert(sub_start, sub_end);
+        }
+        if frame_newly_covered > 0 {
+            self.metrics.add_spool_bytes(frame_newly_covered);
+            self.stats
+                .bytes_uploaded_total
+                .fetch_add(frame_newly_covered, Ordering::Relaxed);
+        }
+
+        let new_contiguous = writer.intervals.contiguous_bytes();
+        if writer.hashed_bytes < new_contiguous {
+            // Fast path: hash in-memory bytes directly when this frame covers `hashed_bytes`
+            // (zero extra disk read on the common in-order path!).
+            if frame_offset <= writer.hashed_bytes && frame_end > writer.hashed_bytes {
+                let skip = (writer.hashed_bytes - frame_offset) as usize;
+                let take_end = frame_end.min(new_contiguous);
+                let take = (take_end - writer.hashed_bytes) as usize;
+                writer.hasher.update(&frame[skip..skip + take]);
+                writer.hashed_bytes = take_end;
+            }
+
+            // Gap-closing path: read any additional newly-contiguous bytes from disk
+            // (already written earlier out-of-order) sequentially into the hasher.
+            if writer.hashed_bytes < new_contiguous {
+                let start = writer.hashed_bytes;
+                let end = new_contiguous;
+                let f = writer.file.clone();
+                let mut hasher = std::mem::replace(&mut writer.hasher, Sha256::new());
+                let hash_res = tokio::task::spawn_blocking(move || -> io::Result<Sha256> {
+                    let mut pos = start;
+                    let mut buf = vec![0u8; HASH_READ_CHUNK_SIZE];
+                    while pos < end {
+                        let to_read = ((end - pos) as usize).min(buf.len());
+                        read_exact_at_file(&f, &mut buf[..to_read], pos)?;
+                        hasher.update(&buf[..to_read]);
+                        pos += to_read as u64;
+                    }
+                    Ok(hasher)
+                })
+                .await;
+                match hash_res {
+                    Ok(Ok(updated)) => {
+                        writer.hasher = updated;
+                        writer.hashed_bytes = end;
+                    }
+                    Ok(Err(e)) => {
+                        drop(writer_guard);
+                        entry
+                            .mark_failed_and_abort(format!("spool hash read error: {e}"))
+                            .await;
+                        return Err(SpoolError::Io(e));
+                    }
+                    Err(e) => {
+                        drop(writer_guard);
+                        entry
+                            .mark_failed_and_abort(format!("spool hash task failed: {e}"))
+                            .await;
+                        return Err(SpoolError::Io(io::Error::other(e.to_string())));
+                    }
+                }
+            }
+        }
+
+        // Publish `contiguous_bytes` watermark to live `SpoolByteStream` readers.
+        {
+            let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.phase == ArtifactPhase::Failed {
+                *writer_guard = None;
+                return Err(SpoolError::UploadFailed(
+                    st.error.clone().unwrap_or_else(|| "upload failed".into()),
+                ));
+            }
+            st.written_bytes = new_contiguous;
+            st.last_activity = Instant::now();
+            let prog = UploadProgress {
+                phase: ArtifactPhase::Uploading,
+                written_bytes: new_contiguous,
+                expected_size: st.expected_size,
+                final_size: None,
+                sha256: st.expected_sha256.clone(),
+                error: None,
+            };
+            let _ = entry.progress_tx.send_replace(prog);
+        }
+
+        // Stream-through R2 multipart dispatch (Issue #1).
+        self.maybe_dispatch_r2_parts(entry, writer, new_contiguous)
+            .await;
+
+        Ok(frame_newly_covered)
     }
 
     async fn drain_chunk_len<S, E>(
@@ -1377,7 +1945,12 @@ impl ArtifactRegistry {
     }
 
     /// Finalize a multi-request chunked upload (`POST /v1/upload-complete/{key}`):
-    /// idempotent if already `Ready`, verifies size & SHA-256, commits to R2, and wakes readers.
+    /// - Idempotent if already `Ready`.
+    /// - Verifies there are NO remaining gaps in received intervals (`409 Conflict` with
+    ///   `expected_offset = contiguous_bytes` while keeping the session alive!).
+    /// - Verifies size & SHA-256 (`400` / `422` + aborts any in-progress R2 multipart upload!).
+    /// - Finishes stream-through R2 multipart (waits for in-flight parts, uploads trailing tail part,
+    ///   calls `complete_multipart_upload`), or falls back to single `put_file` if `< r2_part_size`.
     pub async fn complete_chunked_upload(
         &self,
         raw_key: &str,
@@ -1401,7 +1974,6 @@ impl ArtifactRegistry {
 
         let mut writer_guard = entry.chunked_writer.lock().await;
 
-        // Check terminal / pending states before taking writer.
         enum Action {
             AlreadyReady(UploadCompleteResponse),
             FinalizeUploading,
@@ -1459,12 +2031,17 @@ impl ArtifactRegistry {
                             )));
                         }
                     }
+                    if st.is_direct_r2 {
+                        return Err(SpoolError::Conflict(format!(
+                            "{key} is a direct-to-R2 upload; call /v1/direct-r2/complete"
+                        )));
+                    }
                     Action::FinalizeUploading
                 }
             }
         };
 
-        let (mut file, hasher) = match action {
+        let writer_opt = match action {
             Action::AlreadyReady(resp) => return Ok(resp),
             Action::FinalizeEmptyPending => {
                 let file = OpenOptions::new()
@@ -1477,107 +2054,226 @@ impl ArtifactRegistry {
                         entry.mark_failed(format!("failed to create empty spool file: {e}"));
                         SpoolError::Io(e)
                     })?;
+                drop(file);
                 {
                     let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.spool_present = true;
                 }
                 self.metrics.uploads_started.fetch_add(1, Ordering::Relaxed);
                 self.stats.uploads_started.fetch_add(1, Ordering::Relaxed);
-                (file, Sha256::new())
+                None
             }
             Action::FinalizeUploading => {
-                let Some(writer) = writer_guard.take() else {
+                let Some(writer) = writer_guard.as_ref() else {
                     return Err(SpoolError::Conflict(format!(
                         "no active chunked writer for {key}"
                     )));
                 };
-                (writer.file, writer.hasher)
+                // Verify NO remaining gaps! Leave `writer` intact so uploader can close the gap
+                // at `expected_offset` and retry `/v1/upload-complete`.
+                if writer.intervals.has_gaps() {
+                    return Err(SpoolError::OffsetMismatch {
+                        expected_offset: writer.intervals.contiguous_bytes(),
+                        got_offset: writer.intervals.max_end(),
+                    });
+                }
+                Some(writer_guard.take().expect("checked present"))
             }
         };
 
-        if let Err(e) = file.flush().await {
-            drop(file);
-            drop(writer_guard);
-            entry.mark_failed(format!("spool flush error at complete: {e}"));
-            return Err(SpoolError::Io(e));
-        }
-        drop(file);
+        let (total_bytes, digest_hex, file_opt, mp_opt) = match writer_opt {
+            Some(writer) => {
+                let contiguous = writer.intervals.contiguous_bytes();
+                let digest = hex::encode(writer.hasher.finalize());
+                (contiguous, digest, Some(writer.file), Some(writer.mp))
+            }
+            None => (0u64, hex::encode(Sha256::new().finalize()), None, None),
+        };
 
-        let digest_hex = hex::encode(hasher.finalize());
-        let (upload_id, total_bytes, content_type, expires_at) = {
+        enum VerifyOutcome {
+            Ok {
+                upload_id: String,
+                content_type: String,
+                expires_at: DateTime<Utc>,
+            },
+            Failed(String),
+            SizeMismatch {
+                expected: u64,
+                actual: u64,
+            },
+            DigestMismatch {
+                expected: String,
+                actual: String,
+            },
+        }
+
+        let verify = {
             let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.phase == ArtifactPhase::Failed {
-                return Err(SpoolError::UploadFailed(
-                    st.error.clone().unwrap_or_else(|| "upload failed".into()),
-                ));
-            }
-            for exp_sz in [st.expected_size, expected_size].into_iter().flatten() {
-                if st.written_bytes != exp_sz {
-                    let actual = st.written_bytes;
-                    drop(st);
-                    drop(writer_guard);
-                    entry.mark_failed(format!(
-                        "size mismatch: expected {exp_sz} bytes, got {actual}"
-                    ));
-                    return Err(SpoolError::SizeMismatch {
-                        expected: exp_sz,
-                        actual,
-                    });
-                }
-            }
+            let size_mismatch = [st.expected_size, expected_size]
+                .into_iter()
+                .flatten()
+                .find(|&sz| total_bytes != sz);
             let sha_mismatch = [st.expected_sha256.as_ref(), norm_sha.as_ref()]
                 .into_iter()
                 .flatten()
                 .find(|exp_sha| *exp_sha != &digest_hex)
                 .cloned();
-            if let Some(expected) = sha_mismatch {
-                drop(st);
-                drop(writer_guard);
-                entry.mark_failed(format!(
-                    "digest mismatch: expected {expected}, got {digest_hex}"
-                ));
-                return Err(SpoolError::DigestMismatch {
+            if st.phase == ArtifactPhase::Failed {
+                VerifyOutcome::Failed(st.error.clone().unwrap_or_else(|| "upload failed".into()))
+            } else if let Some(exp_sz) = size_mismatch {
+                VerifyOutcome::SizeMismatch {
+                    expected: exp_sz,
+                    actual: total_bytes,
+                }
+            } else if let Some(expected) = sha_mismatch {
+                VerifyOutcome::DigestMismatch {
                     expected,
-                    actual: digest_hex,
-                });
+                    actual: digest_hex.clone(),
+                }
+            } else {
+                st.phase = ArtifactPhase::Committing;
+                st.written_bytes = total_bytes;
+                st.final_size = Some(total_bytes);
+                st.sha256 = Some(digest_hex.clone());
+                st.last_activity = Instant::now();
+                let prog = UploadProgress {
+                    phase: ArtifactPhase::Committing,
+                    written_bytes: total_bytes,
+                    expected_size: Some(total_bytes),
+                    final_size: Some(total_bytes),
+                    sha256: Some(digest_hex.clone()),
+                    error: None,
+                };
+                let _ = entry.progress_tx.send_replace(prog);
+                VerifyOutcome::Ok {
+                    upload_id: st.upload_id.clone(),
+                    content_type: st.content_type.clone(),
+                    expires_at: st.expires_at,
+                }
             }
+        };
 
-            st.phase = ArtifactPhase::Committing;
-            st.final_size = Some(st.written_bytes);
-            st.sha256 = Some(digest_hex.clone());
-            st.last_activity = Instant::now();
-            let prog = UploadProgress {
-                phase: ArtifactPhase::Committing,
-                written_bytes: st.written_bytes,
-                expected_size: Some(st.written_bytes),
-                final_size: Some(st.written_bytes),
-                sha256: Some(digest_hex.clone()),
-                error: None,
-            };
-            let _ = entry.progress_tx.send_replace(prog);
-            (
-                st.upload_id.clone(),
-                st.written_bytes,
-                st.content_type.clone(),
-                st.expires_at,
-            )
+        // Release `writer_guard` now (either failing or phase is `Committing`).
+        drop(writer_guard);
+
+        let (upload_id, content_type, expires_at) = match verify {
+            VerifyOutcome::Ok {
+                upload_id,
+                content_type,
+                expires_at,
+            } => (upload_id, content_type, expires_at),
+            VerifyOutcome::Failed(msg) => return Err(SpoolError::UploadFailed(msg)),
+            VerifyOutcome::SizeMismatch { expected, actual } => {
+                drop(mp_opt);
+                drop(file_opt);
+                entry
+                    .mark_failed_and_abort(format!(
+                        "size mismatch: expected {expected} bytes, got {actual}"
+                    ))
+                    .await;
+                return Err(SpoolError::SizeMismatch { expected, actual });
+            }
+            VerifyOutcome::DigestMismatch { expected, actual } => {
+                drop(mp_opt);
+                drop(file_opt);
+                entry
+                    .mark_failed_and_abort(format!(
+                        "digest mismatch: expected {expected}, got {actual}"
+                    ))
+                    .await;
+                return Err(SpoolError::DigestMismatch { expected, actual });
+            }
         };
 
         let _commit_pin = self.pin_entry(&entry);
 
-        if let Err(err) = self
-            .commit_spool_to_r2(&entry, total_bytes, &content_type, &digest_hex, expires_at)
-            .await
-        {
+        let commit_result: Result<(), StoreError> = async {
+            if let Some(mut mp) = mp_opt {
+                if let Some(r2_upload_id) = mp.r2_upload_id.clone() {
+                    // Wait for all in-flight stream-through R2 part uploads to finish.
+                    while let Some(res) = mp.in_flight.join_next().await {
+                        match res {
+                            Ok(Ok(part)) => mp.completed_parts.push(part),
+                            Ok(Err(err)) => {
+                                if mp.failed_error.is_none() {
+                                    mp.failed_error = Some(err);
+                                }
+                            }
+                            Err(join_err) => {
+                                if mp.failed_error.is_none() {
+                                    mp.failed_error = Some(StoreError::Http(format!(
+                                        "R2 upload_part task failed: {join_err}"
+                                    )));
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(err) = mp.failed_error.take() {
+                        return Err(err);
+                    }
+
+                    // Upload any trailing `< r2_part_size` tail slice as the final multipart part.
+                    let remaining = total_bytes.saturating_sub(mp.dispatched_bytes);
+                    if remaining > 0 {
+                        let tail_offset = mp.dispatched_bytes;
+                        let tail_part_number = mp.next_part_number;
+                        let f = file_opt
+                            .as_ref()
+                            .expect("spool file handle present")
+                            .clone();
+                        let tail_bytes =
+                            tokio::task::spawn_blocking(move || -> io::Result<Bytes> {
+                                let mut buf = vec![0u8; remaining as usize];
+                                read_exact_at_file(&f, &mut buf, tail_offset)?;
+                                Ok(Bytes::from(buf))
+                            })
+                            .await
+                            .map_err(|e| StoreError::Http(format!("tail read task failed: {e}")))?
+                            .map_err(StoreError::Io)?;
+
+                        let etag = upload_part_with_retry(
+                            &self.store,
+                            &self.stats,
+                            &entry.key,
+                            &r2_upload_id,
+                            tail_part_number,
+                            tail_bytes,
+                            self.config.r2_commit_retries,
+                            self.config.r2_commit_retry_backoff,
+                        )
+                        .await?;
+                        mp.completed_parts.push((tail_part_number, etag));
+                    }
+
+                    mp.completed_parts.sort_by_key(|(num, _)| *num);
+                    self.complete_multipart_with_retry(
+                        &entry.key,
+                        &r2_upload_id,
+                        &mp.completed_parts,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
+
+            // Fallback: artifact was smaller than `r2_part_size` (no multipart started); use single `put_file`.
+            drop(file_opt);
+            self.commit_spool_to_r2(&entry, total_bytes, &content_type, &digest_hex, expires_at)
+                .await
+        }
+        .await;
+
+        if let Err(err) = commit_result {
             drop(_commit_pin);
-            drop(writer_guard);
-            entry.mark_failed(format!("R2 commit failed: {err}"));
+            entry
+                .mark_failed_and_abort(format!("R2 commit failed: {err}"))
+                .await;
             return Err(SpoolError::Store(err));
         }
 
         self.mark_entry_ready(&entry, total_bytes, &digest_hex);
         drop(_commit_pin);
-        drop(writer_guard);
 
         Ok(UploadCompleteResponse {
             key: entry.key.clone(),
@@ -1585,6 +2281,554 @@ impl ArtifactRegistry {
             state: ArtifactPhase::Ready,
             size_bytes: total_bytes,
             sha256: digest_hex,
+            expires_at: expires_at.to_rfc3339(),
+        })
+    }
+
+    /// Initialize a hybrid direct-to-R2 presigned multipart upload (`POST /v1/direct-r2/init/{key}`).
+    /// - If `size_bytes < direct_r2_min_bytes` OR an active `stream_lease` waiter is already
+    ///   attached/reserved for `key`, returns `DirectR2InitResponse::RelayChunked` so the client
+    ///   uses the cut-through relay!
+    /// - Otherwise starts an R2 multipart upload, presigns `PUT` URLs for each part (`1..=N`),
+    ///   registers the direct-R2 session without touching local spool disk, and returns `DirectR2`.
+    pub async fn init_direct_r2_upload(
+        &self,
+        raw_key: &str,
+        req: DirectR2InitRequest,
+    ) -> Result<DirectR2InitResponse, SpoolError> {
+        let key =
+            validate_artifact_key(raw_key).map_err(|e| SpoolError::BadRequest(e.to_string()))?;
+        if req.size_bytes > self.config.max_artifact_bytes {
+            return Err(SpoolError::PayloadTooLarge {
+                max_bytes: self.config.max_artifact_bytes,
+            });
+        }
+        let norm_sha = match req.sha256.as_deref() {
+            Some(s) if !s.trim().is_empty() => {
+                Some(validate_sha256_hex(s).map_err(|e| SpoolError::BadRequest(e.to_string()))?)
+            }
+            _ => None,
+        };
+        let ttl = clamp_ttl(
+            req.ttl_secs,
+            self.config.default_ttl_secs,
+            self.config.max_ttl_secs,
+        );
+        let now_utc = Utc::now();
+        let expires_at = now_utc + chrono::Duration::seconds(ttl as i64);
+        let content_type = req
+            .content_type
+            .unwrap_or_else(|| "application/octet-stream".to_string());
+
+        // Check existing entry state & active stream_lease waiters.
+        let existing_pending_uid = {
+            let map = self.entries.read().await;
+            if let Some(existing) = map.get(&key) {
+                let mut st = existing.state.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                st.reservations.retain(|_, dl| *dl > now);
+                match st.phase {
+                    ArtifactPhase::Pending => {
+                        let has_waiter = existing.active_stream_leases.load(Ordering::Acquire) > 0
+                            || !st.reservations.is_empty();
+                        if has_waiter {
+                            return Ok(DirectR2InitResponse::RelayChunked {
+                                key,
+                                upload_id: Some(st.upload_id.clone()),
+                                reason:
+                                    "active stream_lease waiter attached; use cut-through relay"
+                                        .into(),
+                            });
+                        }
+                        Some(st.upload_id.clone())
+                    }
+                    ArtifactPhase::Uploading | ArtifactPhase::Committing | ArtifactPhase::Ready => {
+                        return Err(SpoolError::Conflict(key));
+                    }
+                    ArtifactPhase::Failed => None,
+                }
+            } else {
+                None
+            }
+        };
+
+        if req.size_bytes < self.config.direct_r2_min_bytes || req.size_bytes == 0 {
+            return Ok(DirectR2InitResponse::RelayChunked {
+                key,
+                upload_id: existing_pending_uid,
+                reason: format!(
+                    "size_bytes ({}) below direct_r2 threshold ({})",
+                    req.size_bytes, self.config.direct_r2_min_bytes
+                ),
+            });
+        }
+
+        let r2_upload_id = self
+            .create_multipart_with_retry(&key, &content_type, norm_sha.as_deref(), Some(expires_at))
+            .await?;
+
+        let min_part_for_limit = req.size_bytes.div_ceil(MAX_S3_MULTIPART_PARTS);
+        let part_size = self.config.r2_part_size.max(min_part_for_limit).max(1);
+        let mut parts = Vec::new();
+        let mut offset = 0u64;
+        let mut part_number = 1u32;
+        while offset < req.size_bytes {
+            let size = part_size.min(req.size_bytes - offset);
+            let url = match self.store.presign_upload_part_url(
+                &key,
+                &r2_upload_id,
+                part_number,
+                self.config.presign_ttl_secs,
+            ) {
+                Ok(u) => u,
+                Err(e) => {
+                    let _ = self.store.abort_multipart_upload(&key, &r2_upload_id).await;
+                    return Err(SpoolError::Store(e));
+                }
+            };
+            parts.push(DirectR2PartUrl {
+                part_number,
+                offset,
+                size,
+                url,
+            });
+            offset += size;
+            part_number += 1;
+        }
+
+        // Register or upgrade entry under write lock (re-checking for concurrent waiters!).
+        enum RegisterDirectOutcome {
+            Registered(String),
+            RelayBecauseWaiter(String),
+            Conflict,
+        }
+
+        let reg_outcome = {
+            let mut map = self.entries.write().await;
+            if let Some(existing) = map.get(&key).cloned() {
+                let mut st = existing.state.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                st.reservations.retain(|_, dl| *dl > now);
+                match st.phase {
+                    ArtifactPhase::Pending => {
+                        let has_waiter = existing.active_stream_leases.load(Ordering::Acquire) > 0
+                            || !st.reservations.is_empty();
+                        if has_waiter {
+                            RegisterDirectOutcome::RelayBecauseWaiter(st.upload_id.clone())
+                        } else {
+                            st.phase = ArtifactPhase::Uploading;
+                            st.content_type = content_type;
+                            st.expected_size = Some(req.size_bytes);
+                            st.expected_sha256 = norm_sha.clone();
+                            st.expires_at = expires_at;
+                            st.last_activity = Instant::now();
+                            st.spool_present = false;
+                            st.is_chunked = false;
+                            st.is_direct_r2 = true;
+                            st.r2_multipart_upload_id = Some(r2_upload_id.clone());
+                            let prog = UploadProgress {
+                                phase: ArtifactPhase::Uploading,
+                                written_bytes: 0,
+                                expected_size: Some(req.size_bytes),
+                                final_size: None,
+                                sha256: norm_sha,
+                                error: None,
+                            };
+                            let _ = existing.progress_tx.send_replace(prog);
+                            RegisterDirectOutcome::Registered(st.upload_id.clone())
+                        }
+                    }
+                    ArtifactPhase::Uploading | ArtifactPhase::Committing | ArtifactPhase::Ready => {
+                        RegisterDirectOutcome::Conflict
+                    }
+                    ArtifactPhase::Failed => {
+                        drop(st);
+                        let entry = self.make_direct_r2_entry(
+                            &key,
+                            req.size_bytes,
+                            norm_sha,
+                            expires_at,
+                            content_type,
+                            r2_upload_id.clone(),
+                        );
+                        let uid = entry
+                            .state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .upload_id
+                            .clone();
+                        map.insert(key.clone(), entry);
+                        RegisterDirectOutcome::Registered(uid)
+                    }
+                }
+            } else {
+                let entry = self.make_direct_r2_entry(
+                    &key,
+                    req.size_bytes,
+                    norm_sha,
+                    expires_at,
+                    content_type,
+                    r2_upload_id.clone(),
+                );
+                let uid = entry
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .upload_id
+                    .clone();
+                map.insert(key.clone(), entry);
+                RegisterDirectOutcome::Registered(uid)
+            }
+        };
+
+        let upload_id = match reg_outcome {
+            RegisterDirectOutcome::Registered(uid) => uid,
+            RegisterDirectOutcome::RelayBecauseWaiter(uid) => {
+                let _ = self.store.abort_multipart_upload(&key, &r2_upload_id).await;
+                return Ok(DirectR2InitResponse::RelayChunked {
+                    key,
+                    upload_id: Some(uid),
+                    reason: "active stream_lease waiter attached; use cut-through relay".into(),
+                });
+            }
+            RegisterDirectOutcome::Conflict => {
+                let _ = self.store.abort_multipart_upload(&key, &r2_upload_id).await;
+                return Err(SpoolError::Conflict(key));
+            }
+        };
+
+        self.metrics.uploads_started.fetch_add(1, Ordering::Relaxed);
+        self.stats.uploads_started.fetch_add(1, Ordering::Relaxed);
+
+        Ok(DirectR2InitResponse::DirectR2 {
+            key,
+            upload_id,
+            r2_upload_id,
+            part_size,
+            parts,
+            expires_at: expires_at.to_rfc3339(),
+        })
+    }
+
+    fn make_direct_r2_entry(
+        &self,
+        key: &str,
+        size_bytes: u64,
+        expected_sha256: Option<String>,
+        expires_at: DateTime<Utc>,
+        content_type: String,
+        r2_upload_id: String,
+    ) -> Arc<ArtifactEntry> {
+        let now_utc = Utc::now();
+        let spool_id = Uuid::new_v4().to_string();
+        let upload_id = Uuid::new_v4().to_string();
+        let spool_path = self.config.spool_dir.join(format!("{spool_id}.spool"));
+        let (progress_tx, _) = watch::channel(UploadProgress {
+            phase: ArtifactPhase::Uploading,
+            written_bytes: 0,
+            expected_size: Some(size_bytes),
+            final_size: None,
+            sha256: expected_sha256.clone(),
+            error: None,
+        });
+        Arc::new(ArtifactEntry {
+            key: key.to_string(),
+            spool_id,
+            spool_path,
+            state: Mutex::new(EntryState {
+                phase: ArtifactPhase::Uploading,
+                upload_id,
+                content_type,
+                expected_size: Some(size_bytes),
+                expected_sha256,
+                written_bytes: 0,
+                final_size: None,
+                sha256: None,
+                error: None,
+                created_at: now_utc,
+                expires_at,
+                last_activity: Instant::now(),
+                r2_committed: false,
+                spool_present: false,
+                is_chunked: false,
+                is_direct_r2: true,
+                r2_multipart_upload_id: Some(r2_upload_id),
+                reservations: HashMap::new(),
+            }),
+            chunked_writer: tokio::sync::Mutex::new(None),
+            progress_tx,
+            active_stream_leases: AtomicUsize::new(0),
+            spool_unlinked: AtomicBool::new(true),
+            store: self.store.clone(),
+            metrics: self.metrics.clone(),
+            stats: self.stats.clone(),
+        })
+    }
+
+    /// Finalize a direct-to-R2 presigned multipart upload (`POST /v1/direct-r2/complete/{key}`):
+    /// completes multipart in R2, verifies the object via `head_object`, and transitions the entry
+    /// directly to `Ready` (zero bytes touch local spool disk).
+    pub async fn complete_direct_r2_upload(
+        &self,
+        raw_key: &str,
+        req: DirectR2CompleteRequest,
+    ) -> Result<UploadCompleteResponse, SpoolError> {
+        let key =
+            validate_artifact_key(raw_key).map_err(|e| SpoolError::BadRequest(e.to_string()))?;
+        let norm_sha = match req.sha256.as_deref() {
+            Some(s) if !s.trim().is_empty() => {
+                Some(validate_sha256_hex(s).map_err(|e| SpoolError::BadRequest(e.to_string()))?)
+            }
+            _ => None,
+        };
+        if req.parts.is_empty() {
+            return Err(SpoolError::BadRequest(
+                "parts list must not be empty".into(),
+            ));
+        }
+
+        let entry = match self.entries.read().await.get(&key).cloned() {
+            Some(e) => e,
+            None => self.lookup_or_hydrate(&key).await?,
+        };
+
+        enum DirectCompletePrep {
+            AlreadyReady(UploadCompleteResponse),
+            Proceed {
+                r2_upload_id: String,
+                expected_size: Option<u64>,
+                expected_sha: Option<String>,
+                expires_at: DateTime<Utc>,
+            },
+            Err(SpoolError),
+            FailSizeMismatch {
+                expected: u64,
+                actual: u64,
+            },
+            FailDigestMismatch {
+                expected: String,
+                actual: String,
+            },
+        }
+
+        let prep = {
+            let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            match st.phase {
+                ArtifactPhase::Ready => {
+                    if req.upload_id == st.upload_id {
+                        DirectCompletePrep::AlreadyReady(UploadCompleteResponse {
+                            key: entry.key.clone(),
+                            upload_id: st.upload_id.clone(),
+                            state: ArtifactPhase::Ready,
+                            size_bytes: st.final_size.unwrap_or(st.written_bytes),
+                            sha256: st.sha256.clone().unwrap_or_default(),
+                            expires_at: st.expires_at.to_rfc3339(),
+                        })
+                    } else {
+                        DirectCompletePrep::Err(SpoolError::Conflict(key.clone()))
+                    }
+                }
+                ArtifactPhase::Failed => DirectCompletePrep::Err(SpoolError::UploadFailed(
+                    st.error.clone().unwrap_or_else(|| "upload failed".into()),
+                )),
+                ArtifactPhase::Committing => DirectCompletePrep::Err(SpoolError::Conflict(
+                    format!("{key} is already committing"),
+                )),
+                ArtifactPhase::Pending => DirectCompletePrep::Err(SpoolError::Conflict(format!(
+                    "{key} has not initialized a direct-to-R2 upload"
+                ))),
+                ArtifactPhase::Uploading => {
+                    if !st.is_direct_r2 {
+                        DirectCompletePrep::Err(SpoolError::Conflict(format!(
+                            "{key} is not a direct-to-R2 upload session"
+                        )))
+                    } else if st.upload_id != req.upload_id {
+                        DirectCompletePrep::Err(SpoolError::Conflict(format!(
+                            "upload_id mismatch for {key}"
+                        )))
+                    } else if let (Some(init_sz), Some(comp_sz)) =
+                        (st.expected_size, req.size_bytes)
+                    {
+                        if init_sz != comp_sz {
+                            DirectCompletePrep::FailSizeMismatch {
+                                expected: init_sz,
+                                actual: comp_sz,
+                            }
+                        } else if let (Some(ref init_sha), Some(ref comp_sha)) =
+                            (&st.expected_sha256, &norm_sha)
+                        {
+                            if init_sha != comp_sha {
+                                DirectCompletePrep::FailDigestMismatch {
+                                    expected: init_sha.clone(),
+                                    actual: comp_sha.clone(),
+                                }
+                            } else if let Some(r2_uid) = st.r2_multipart_upload_id.clone() {
+                                st.phase = ArtifactPhase::Committing;
+                                st.last_activity = Instant::now();
+                                DirectCompletePrep::Proceed {
+                                    r2_upload_id: r2_uid,
+                                    expected_size: req.size_bytes.or(st.expected_size),
+                                    expected_sha: norm_sha
+                                        .clone()
+                                        .or_else(|| st.expected_sha256.clone()),
+                                    expires_at: st.expires_at,
+                                }
+                            } else {
+                                DirectCompletePrep::Err(SpoolError::Conflict(format!(
+                                    "missing r2_upload_id for {key}"
+                                )))
+                            }
+                        } else if let Some(r2_uid) = st.r2_multipart_upload_id.clone() {
+                            st.phase = ArtifactPhase::Committing;
+                            st.last_activity = Instant::now();
+                            DirectCompletePrep::Proceed {
+                                r2_upload_id: r2_uid,
+                                expected_size: req.size_bytes.or(st.expected_size),
+                                expected_sha: norm_sha
+                                    .clone()
+                                    .or_else(|| st.expected_sha256.clone()),
+                                expires_at: st.expires_at,
+                            }
+                        } else {
+                            DirectCompletePrep::Err(SpoolError::Conflict(format!(
+                                "missing r2_upload_id for {key}"
+                            )))
+                        }
+                    } else if let (Some(ref init_sha), Some(ref comp_sha)) =
+                        (&st.expected_sha256, &norm_sha)
+                    {
+                        if init_sha != comp_sha {
+                            DirectCompletePrep::FailDigestMismatch {
+                                expected: init_sha.clone(),
+                                actual: comp_sha.clone(),
+                            }
+                        } else if let Some(r2_uid) = st.r2_multipart_upload_id.clone() {
+                            st.phase = ArtifactPhase::Committing;
+                            st.last_activity = Instant::now();
+                            DirectCompletePrep::Proceed {
+                                r2_upload_id: r2_uid,
+                                expected_size: req.size_bytes.or(st.expected_size),
+                                expected_sha: norm_sha
+                                    .clone()
+                                    .or_else(|| st.expected_sha256.clone()),
+                                expires_at: st.expires_at,
+                            }
+                        } else {
+                            DirectCompletePrep::Err(SpoolError::Conflict(format!(
+                                "missing r2_upload_id for {key}"
+                            )))
+                        }
+                    } else if let Some(r2_uid) = st.r2_multipart_upload_id.clone() {
+                        st.phase = ArtifactPhase::Committing;
+                        st.last_activity = Instant::now();
+                        DirectCompletePrep::Proceed {
+                            r2_upload_id: r2_uid,
+                            expected_size: req.size_bytes.or(st.expected_size),
+                            expected_sha: norm_sha.clone().or_else(|| st.expected_sha256.clone()),
+                            expires_at: st.expires_at,
+                        }
+                    } else {
+                        DirectCompletePrep::Err(SpoolError::Conflict(format!(
+                            "missing r2_upload_id for {key}"
+                        )))
+                    }
+                }
+            }
+        };
+
+        let (r2_upload_id, expected_size, expected_sha, expires_at) = match prep {
+            DirectCompletePrep::AlreadyReady(resp) => return Ok(resp),
+            DirectCompletePrep::Err(e) => return Err(e),
+            DirectCompletePrep::FailSizeMismatch { expected, actual } => {
+                entry
+                    .mark_failed_and_abort(format!(
+                        "size mismatch: expected {expected}, got {actual}"
+                    ))
+                    .await;
+                return Err(SpoolError::SizeMismatch { expected, actual });
+            }
+            DirectCompletePrep::FailDigestMismatch { expected, actual } => {
+                entry
+                    .mark_failed_and_abort(format!(
+                        "digest mismatch: expected {expected}, got {actual}"
+                    ))
+                    .await;
+                return Err(SpoolError::DigestMismatch { expected, actual });
+            }
+            DirectCompletePrep::Proceed {
+                r2_upload_id,
+                expected_size,
+                expected_sha,
+                expires_at,
+            } => (r2_upload_id, expected_size, expected_sha, expires_at),
+        };
+
+        let mut parts: Vec<(u32, String)> = req
+            .parts
+            .into_iter()
+            .map(|p| (p.part_number, p.etag))
+            .collect();
+        parts.sort_by_key(|(num, _)| *num);
+
+        if let Err(err) = self
+            .complete_multipart_with_retry(&entry.key, &r2_upload_id, &parts)
+            .await
+        {
+            entry
+                .mark_failed_and_abort(format!("direct-R2 complete failed: {err}"))
+                .await;
+            return Err(SpoolError::Store(err));
+        }
+
+        // Verify committed object via HEAD in R2!
+        let head = match self.store.head_object(&entry.key).await {
+            Ok(Some(h)) => h,
+            Ok(None) => {
+                entry
+                    .mark_failed_and_abort("direct-R2 object missing after complete")
+                    .await;
+                return Err(SpoolError::Store(StoreError::S3Status {
+                    status: 404,
+                    body: format!("object {key} missing after CompleteMultipartUpload"),
+                }));
+            }
+            Err(err) => {
+                entry
+                    .mark_failed_and_abort(format!("direct-R2 head verification failed: {err}"))
+                    .await;
+                return Err(SpoolError::Store(err));
+            }
+        };
+
+        if let Some(exp_sz) = expected_size {
+            if head.size_bytes != exp_sz {
+                let _ = self.store.delete_object(&entry.key).await;
+                entry
+                    .mark_failed_and_abort(format!(
+                        "direct-R2 size mismatch: expected {exp_sz}, got {}",
+                        head.size_bytes
+                    ))
+                    .await;
+                return Err(SpoolError::SizeMismatch {
+                    expected: exp_sz,
+                    actual: head.size_bytes,
+                });
+            }
+        }
+
+        let final_sha = expected_sha.or(head.sha256).unwrap_or_default();
+
+        self.stats
+            .bytes_uploaded_total
+            .fetch_add(head.size_bytes, Ordering::Relaxed);
+        self.mark_entry_ready(&entry, head.size_bytes, &final_sha);
+
+        Ok(UploadCompleteResponse {
+            key: entry.key.clone(),
+            upload_id: req.upload_id,
+            state: ArtifactPhase::Ready,
+            size_bytes: head.size_bytes,
+            sha256: final_sha,
             expires_at: expires_at.to_rfc3339(),
         })
     }
@@ -1650,12 +2894,15 @@ impl ArtifactRegistry {
                     r2_committed: true,
                     spool_present: false,
                     is_chunked: false,
+                    is_direct_r2: false,
+                    r2_multipart_upload_id: None,
                     reservations: HashMap::new(),
                 }),
                 chunked_writer: tokio::sync::Mutex::new(None),
                 progress_tx,
                 active_stream_leases: AtomicUsize::new(0),
                 spool_unlinked: AtomicBool::new(true),
+                store: self.store.clone(),
                 metrics: self.metrics.clone(),
                 stats: self.stats.clone(),
             });
@@ -1702,6 +2949,12 @@ impl ArtifactRegistry {
                 st.error.clone().unwrap_or_else(|| "upload failed".into()),
             )),
             ArtifactPhase::Pending | ArtifactPhase::Uploading | ArtifactPhase::Committing => {
+                if st.is_direct_r2 {
+                    return Err(SpoolError::Conflict(format!(
+                        "{} is uploading directly to R2; retry once ready",
+                        entry.key
+                    )));
+                }
                 let lease_id = Uuid::new_v4().to_string();
                 st.reservations.insert(
                     lease_id.clone(),
@@ -1745,8 +2998,6 @@ impl ArtifactRegistry {
 
             match st.phase {
                 ArtifactPhase::Ready => {
-                    // If client had an explicit lease AND the spool is still present, we can still
-                    // redirect to R2 (which is even faster and immediately frees the spool!).
                     let _ = had_valid_reservation;
                     let size_bytes = st.final_size.unwrap_or(st.written_bytes);
                     let sha256 = st.sha256.clone();
@@ -1775,6 +3026,12 @@ impl ArtifactRegistry {
                     ));
                 }
                 ArtifactPhase::Pending | ArtifactPhase::Uploading | ArtifactPhase::Committing => {
+                    if st.is_direct_r2 {
+                        return Err(SpoolError::Conflict(format!(
+                            "{} is uploading directly to R2; retry once ready",
+                            entry.key
+                        )));
+                    }
                     // Increment active_stream_leases WHILE holding `entry.state` lock!
                     // This guarantees the spool cannot be unlinked before this reader finishes.
                     entry.active_stream_leases.fetch_add(1, Ordering::AcqRel);
@@ -1809,7 +3066,7 @@ impl ArtifactRegistry {
             validate_artifact_key(raw_key).map_err(|e| SpoolError::BadRequest(e.to_string()))?;
         let removed = self.entries.write().await.remove(&key);
         if let Some(ref entry) = removed {
-            entry.mark_failed("artifact deleted");
+            entry.mark_failed_and_abort("artifact deleted").await;
             entry.maybe_unlink_spool();
         }
         let r2_existed = self.store.head_object(&key).await?.is_some();
@@ -1820,6 +3077,45 @@ impl ArtifactRegistry {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn upload_part_with_retry(
+    store: &Arc<dyn ObjectStore>,
+    stats: &Arc<ServiceStats>,
+    key: &str,
+    upload_id: &str,
+    part_number: u32,
+    data: Bytes,
+    retries: usize,
+    backoff: Duration,
+) -> Result<String, StoreError> {
+    let mut last_err = None;
+    for attempt in 0..=retries {
+        if attempt > 0 {
+            let shift = (attempt - 1).min(4) as u32;
+            tokio::time::sleep(backoff * (1u32 << shift)).await;
+        }
+        match store
+            .upload_part(key, upload_id, part_number, data.clone())
+            .await
+        {
+            Ok(etag) => return Ok(etag),
+            Err(e) => {
+                stats.r2_commit_errors.fetch_add(1, Ordering::Relaxed);
+                warn!(
+                    key,
+                    upload_id,
+                    part_number,
+                    attempt,
+                    error = %e,
+                    "R2 upload_part attempt failed"
+                );
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.expect("at least one attempt"))
+}
+
 impl ArtifactMetrics {
     pub fn new_default() -> Self {
         Self::default()
@@ -1827,7 +3123,8 @@ impl ArtifactMetrics {
 }
 
 /// Async byte stream reading sequentially from a pinned disk spool, stalling cleanly
-/// on `watch::Receiver<UploadProgress>` whenever it catches up to the uploader.
+/// on `watch::Receiver<UploadProgress>` whenever it catches up to the uploader's
+/// `contiguous_bytes` watermark.
 pub struct SpoolByteStream {
     inner: Pin<Box<dyn Stream<Item = Result<Bytes, io::Error>> + Send>>,
 }
@@ -1874,7 +3171,7 @@ impl SpoolByteStream {
                     }
 
                     if st.offset < progress.written_bytes {
-                        // Open spool file lazily once at least 1 byte has been written.
+                        // Open spool file lazily once at least 1 contiguous byte has been written.
                         if st.file.is_none() {
                             let f = File::open(&entry.spool_path).await?;
                             st.file = Some(f);
@@ -1966,5 +3263,47 @@ impl Stream for SpoolByteStream {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.inner.as_mut().poll_next(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interval_set_merges_out_of_order_and_tracks_contiguous_prefix() {
+        let mut set = IntervalSet::new();
+        assert_eq!(set.contiguous_bytes(), 0);
+        assert!(!set.has_gaps());
+
+        // Chunk 2 arrives first: [200, 300)
+        assert_eq!(set.uncovered_subranges(200, 300), vec![(200, 300)]);
+        assert_eq!(set.insert(200, 300), 100);
+        assert_eq!(set.contiguous_bytes(), 0);
+        assert_eq!(set.max_end(), 300);
+        assert!(set.has_gaps());
+
+        // Chunk 0 arrives next: [0, 100)
+        assert_eq!(set.insert(0, 100), 100);
+        assert_eq!(set.contiguous_bytes(), 100);
+        assert!(set.has_gaps());
+
+        // Duplicate chunk 0: uncovered is empty, newly covered is 0
+        assert!(set.contains_range(0, 100));
+        assert!(set.uncovered_subranges(0, 100).is_empty());
+        assert_eq!(set.insert(0, 100), 0);
+
+        // Partial overlap [50, 150): only [100, 150) is uncovered
+        assert_eq!(set.uncovered_subranges(50, 150), vec![(100, 150)]);
+        assert_eq!(set.insert(50, 150), 50);
+        assert_eq!(set.contiguous_bytes(), 150);
+        assert!(set.has_gaps());
+
+        // Gap closer [150, 200) bridges everything to [0, 300)
+        assert_eq!(set.uncovered_subranges(150, 200), vec![(150, 200)]);
+        assert_eq!(set.insert(150, 200), 50);
+        assert_eq!(set.contiguous_bytes(), 300);
+        assert_eq!(set.max_end(), 300);
+        assert!(!set.has_gaps());
     }
 }

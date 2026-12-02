@@ -2,6 +2,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
@@ -82,6 +83,29 @@ pub trait ObjectStore: Send + Sync {
         expires_at: DateTime<Utc>,
     ) -> Result<(), StoreError>;
 
+    async fn create_multipart_upload(
+        &self,
+        key: &str,
+        content_type: &str,
+        sha256: Option<&str>,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<String, StoreError>;
+
+    async fn upload_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: u32,
+        data: Bytes,
+    ) -> Result<String, StoreError>;
+
+    async fn complete_multipart_upload(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: Vec<(u32, String)>,
+    ) -> Result<(), StoreError>;
+
     async fn head_object(&self, key: &str) -> Result<Option<ObjectHead>, StoreError>;
 
     async fn delete_object(&self, key: &str) -> Result<(), StoreError>;
@@ -93,6 +117,14 @@ pub trait ObjectStore: Send + Sync {
     async fn abort_multipart_upload(&self, key: &str, upload_id: &str) -> Result<(), StoreError>;
 
     fn presign_get_url(&self, key: &str, expires_in_secs: u64) -> Result<String, StoreError>;
+
+    fn presign_upload_part_url(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: u32,
+        expires_in_secs: u64,
+    ) -> Result<String, StoreError>;
 }
 
 #[derive(Debug, Clone)]
@@ -221,8 +253,9 @@ impl R2ObjectStore {
         canonical_uri: &str,
         query: &[(String, String)],
         extra_headers: &[(String, String)],
-        body: Vec<u8>,
+        body: impl Into<Bytes>,
     ) -> Result<reqwest::Response, StoreError> {
+        let body: Bytes = body.into();
         let payload_hash = sha256_hex(&body);
         let url = self.build_url(canonical_uri, query);
         let signed = self.sign_headers(
@@ -252,76 +285,23 @@ impl R2ObjectStore {
         sha256: &str,
         expires_at: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        let uri = self.canonical_uri(Some(key));
-        let init_query = vec![("uploads".into(), "".into())];
-        let meta_headers = vec![
-            ("content-type".into(), content_type.to_string()),
-            ("x-amz-meta-sha256".into(), sha256.to_string()),
-            ("x-amz-meta-expires-at".into(), expires_at.to_rfc3339()),
-        ];
-
-        let resp = self
-            .send_signed(
-                reqwest::Method::POST,
-                &uri,
-                &init_query,
-                &meta_headers,
-                Vec::new(),
-            )
+        let upload_id = self
+            .create_multipart_upload(key, content_type, Some(sha256), Some(expires_at))
             .await?;
-        let status = resp.status().as_u16();
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| StoreError::Http(e.to_string()))?;
-        if !(200..300).contains(&status) {
-            return Err(StoreError::S3Status { status, body });
-        }
-        let upload_id = parse_xml_tag(&body, "UploadId")
-            .ok_or_else(|| StoreError::Xml(format!("missing UploadId in: {body}")))?;
 
-        debug!(key, upload_id = %upload_id, "started R2 multipart upload");
-
-        let result: Result<Vec<(usize, String)>, StoreError> = async {
+        let result: Result<Vec<(u32, String)>, StoreError> = async {
             let mut file = File::open(file_path).await?;
             let mut parts = Vec::new();
-            let mut part_num = 1usize;
+            let mut part_num = 1u32;
             let mut buf = vec![0u8; MULTIPART_PART_SIZE];
             loop {
                 let n = read_full_chunk(&mut file, &mut buf).await?;
                 if n == 0 {
                     break;
                 }
-                let part_query = vec![
-                    ("partNumber".into(), part_num.to_string()),
-                    ("uploadId".into(), upload_id.clone()),
-                ];
-                let presp = self
-                    .send_signed(
-                        reqwest::Method::PUT,
-                        &uri,
-                        &part_query,
-                        &[],
-                        buf[..n].to_vec(),
-                    )
+                let etag = self
+                    .upload_part(key, &upload_id, part_num, Bytes::copy_from_slice(&buf[..n]))
                     .await?;
-                let pstatus = presp.status().as_u16();
-                let etag = presp
-                    .headers()
-                    .get("etag")
-                    .and_then(|v| v.to_str().ok())
-                    .map(|s| s.to_string());
-                let pbody = presp
-                    .text()
-                    .await
-                    .map_err(|e| StoreError::Http(e.to_string()))?;
-                if !(200..300).contains(&pstatus) {
-                    return Err(StoreError::S3Status {
-                        status: pstatus,
-                        body: pbody,
-                    });
-                }
-                let etag = etag.ok_or_else(|| StoreError::Xml("missing ETag header".into()))?;
                 parts.push((part_num, etag));
                 part_num += 1;
             }
@@ -338,41 +318,54 @@ impl R2ObjectStore {
             }
         };
 
-        let mut xml = String::from("<CompleteMultipartUpload>");
-        for (num, etag) in parts {
-            let clean_etag = etag
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;");
-            xml.push_str(&format!(
-                "<Part><PartNumber>{num}</PartNumber><ETag>{clean_etag}</ETag></Part>"
-            ));
-        }
-        xml.push_str("</CompleteMultipartUpload>");
-
-        let complete_query = vec![("uploadId".into(), upload_id.clone())];
-        let cresp = self
-            .send_signed(
-                reqwest::Method::POST,
-                &uri,
-                &complete_query,
-                &[("content-type".into(), "application/xml".into())],
-                xml.into_bytes(),
-            )
-            .await?;
-        let cstatus = cresp.status().as_u16();
-        let cbody = cresp
-            .text()
-            .await
-            .map_err(|e| StoreError::Http(e.to_string()))?;
-        if !(200..300).contains(&cstatus) {
+        if let Err(err) = self.complete_multipart_upload(key, &upload_id, parts).await {
             let _ = self.abort_multipart_upload(key, &upload_id).await;
-            return Err(StoreError::S3Status {
-                status: cstatus,
-                body: cbody,
-            });
+            return Err(err);
         }
         Ok(())
+    }
+
+    fn presign_url(
+        &self,
+        method: &str,
+        key: &str,
+        extra_query: &[(String, String)],
+        expires_in_secs: u64,
+    ) -> Result<String, StoreError> {
+        let now = Utc::now();
+        let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+        let date_stamp = now.format("%Y%m%d").to_string();
+        let canonical_uri = self.canonical_uri(Some(key));
+        let credential_scope = format!("{date_stamp}/{}/s3/aws4_request", self.cfg.region);
+        let credential = format!("{}/{credential_scope}", self.cfg.access_key_id);
+        let expires = expires_in_secs.clamp(60, 7 * 24 * 3600);
+
+        let mut query = Vec::with_capacity(extra_query.len() + 6);
+        query.extend_from_slice(extra_query);
+        query.push(("X-Amz-Algorithm".into(), "AWS4-HMAC-SHA256".into()));
+        query.push(("X-Amz-Credential".into(), credential));
+        query.push(("X-Amz-Date".into(), amz_date.clone()));
+        query.push(("X-Amz-Expires".into(), expires.to_string()));
+        query.push(("X-Amz-SignedHeaders".into(), "host".into()));
+
+        let canonical_qs = canonical_query_string(&query);
+        let canonical_headers = format!("host:{}\n", self.host);
+        let canonical_request = format!(
+            "{method}\n{canonical_uri}\n{canonical_qs}\n{canonical_headers}\nhost\nUNSIGNED-PAYLOAD"
+        );
+        let canonical_req_hash = sha256_hex(canonical_request.as_bytes());
+        let string_to_sign =
+            format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{canonical_req_hash}");
+        let signing_key = derive_signing_key(
+            &self.cfg.secret_access_key,
+            &date_stamp,
+            &self.cfg.region,
+            "s3",
+        );
+        let signature = hex::encode(hmac_sha256(&signing_key, string_to_sign.as_bytes()));
+
+        query.push(("X-Amz-Signature".into(), signature));
+        Ok(self.build_url(&canonical_uri, &query))
     }
 }
 
@@ -406,6 +399,124 @@ impl ObjectStore for R2ObjectStore {
         if !(200..300).contains(&status) {
             let text = resp.text().await.unwrap_or_default();
             return Err(StoreError::S3Status { status, body: text });
+        }
+        Ok(())
+    }
+
+    async fn create_multipart_upload(
+        &self,
+        key: &str,
+        content_type: &str,
+        sha256: Option<&str>,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<String, StoreError> {
+        let uri = self.canonical_uri(Some(key));
+        let init_query = vec![("uploads".into(), "".into())];
+        let mut meta_headers = vec![("content-type".into(), content_type.to_string())];
+        if let Some(sha) = sha256 {
+            meta_headers.push(("x-amz-meta-sha256".into(), sha.to_string()));
+        }
+        if let Some(exp) = expires_at {
+            meta_headers.push(("x-amz-meta-expires-at".into(), exp.to_rfc3339()));
+        }
+
+        let resp = self
+            .send_signed(
+                reqwest::Method::POST,
+                &uri,
+                &init_query,
+                &meta_headers,
+                Bytes::new(),
+            )
+            .await?;
+        let status = resp.status().as_u16();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| StoreError::Http(e.to_string()))?;
+        if !(200..300).contains(&status) {
+            return Err(StoreError::S3Status { status, body });
+        }
+        let upload_id = parse_xml_tag(&body, "UploadId")
+            .ok_or_else(|| StoreError::Xml(format!("missing UploadId in: {body}")))?;
+        debug!(key, upload_id = %upload_id, "started R2 multipart upload");
+        Ok(upload_id)
+    }
+
+    async fn upload_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: u32,
+        data: Bytes,
+    ) -> Result<String, StoreError> {
+        let uri = self.canonical_uri(Some(key));
+        let part_query = vec![
+            ("partNumber".into(), part_number.to_string()),
+            ("uploadId".into(), upload_id.to_string()),
+        ];
+        let presp = self
+            .send_signed(reqwest::Method::PUT, &uri, &part_query, &[], data)
+            .await?;
+        let pstatus = presp.status().as_u16();
+        let etag = presp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let pbody = presp
+            .text()
+            .await
+            .map_err(|e| StoreError::Http(e.to_string()))?;
+        if !(200..300).contains(&pstatus) {
+            return Err(StoreError::S3Status {
+                status: pstatus,
+                body: pbody,
+            });
+        }
+        etag.ok_or_else(|| StoreError::Xml("missing ETag header".into()))
+    }
+
+    async fn complete_multipart_upload(
+        &self,
+        key: &str,
+        upload_id: &str,
+        mut parts: Vec<(u32, String)>,
+    ) -> Result<(), StoreError> {
+        parts.sort_by_key(|(num, _)| *num);
+        let mut xml = String::from("<CompleteMultipartUpload>");
+        for (num, etag) in parts {
+            let clean_etag = etag
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            xml.push_str(&format!(
+                "<Part><PartNumber>{num}</PartNumber><ETag>{clean_etag}</ETag></Part>"
+            ));
+        }
+        xml.push_str("</CompleteMultipartUpload>");
+
+        let uri = self.canonical_uri(Some(key));
+        let complete_query = vec![("uploadId".into(), upload_id.to_string())];
+        let cresp = self
+            .send_signed(
+                reqwest::Method::POST,
+                &uri,
+                &complete_query,
+                &[("content-type".into(), "application/xml".into())],
+                xml.into_bytes(),
+            )
+            .await?;
+        let cstatus = cresp.status().as_u16();
+        let cbody = cresp
+            .text()
+            .await
+            .map_err(|e| StoreError::Http(e.to_string()))?;
+        if !(200..300).contains(&cstatus) {
+            return Err(StoreError::S3Status {
+                status: cstatus,
+                body: cbody,
+            });
         }
         Ok(())
     }
@@ -536,39 +647,21 @@ impl ObjectStore for R2ObjectStore {
     }
 
     fn presign_get_url(&self, key: &str, expires_in_secs: u64) -> Result<String, StoreError> {
-        let now = Utc::now();
-        let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-        let date_stamp = now.format("%Y%m%d").to_string();
-        let canonical_uri = self.canonical_uri(Some(key));
-        let credential_scope = format!("{date_stamp}/{}/s3/aws4_request", self.cfg.region);
-        let credential = format!("{}/{credential_scope}", self.cfg.access_key_id);
-        let expires = expires_in_secs.clamp(60, 7 * 24 * 3600);
+        self.presign_url("GET", key, &[], expires_in_secs)
+    }
 
-        let mut query = vec![
-            ("X-Amz-Algorithm".into(), "AWS4-HMAC-SHA256".into()),
-            ("X-Amz-Credential".into(), credential),
-            ("X-Amz-Date".into(), amz_date.clone()),
-            ("X-Amz-Expires".into(), expires.to_string()),
-            ("X-Amz-SignedHeaders".into(), "host".into()),
+    fn presign_upload_part_url(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: u32,
+        expires_in_secs: u64,
+    ) -> Result<String, StoreError> {
+        let extra = vec![
+            ("partNumber".into(), part_number.to_string()),
+            ("uploadId".into(), upload_id.to_string()),
         ];
-        let canonical_qs = canonical_query_string(&query);
-        let canonical_headers = format!("host:{}\n", self.host);
-        let canonical_request = format!(
-            "GET\n{canonical_uri}\n{canonical_qs}\n{canonical_headers}\nhost\nUNSIGNED-PAYLOAD"
-        );
-        let canonical_req_hash = sha256_hex(canonical_request.as_bytes());
-        let string_to_sign =
-            format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{canonical_req_hash}");
-        let signing_key = derive_signing_key(
-            &self.cfg.secret_access_key,
-            &date_stamp,
-            &self.cfg.region,
-            "s3",
-        );
-        let signature = hex::encode(hmac_sha256(&signing_key, string_to_sign.as_bytes()));
-
-        query.push(("X-Amz-Signature".into(), signature));
-        Ok(self.build_url(&canonical_uri, &query))
+        self.presign_url("PUT", key, &extra, expires_in_secs)
     }
 }
 
@@ -813,6 +906,19 @@ mod tests {
         assert!(url.contains("X-Amz-SignedHeaders=host"));
         assert!(url.contains("X-Amz-Signature="));
         assert!(url.contains("X-Amz-Expires=900"));
+
+        let part_url = store
+            .presign_upload_part_url("soldr/1234/1/macos-arm64.tar", "mp-up-42", 3, 600)
+            .unwrap();
+        assert!(part_url.starts_with(
+            "https://acct123.r2.cloudflarestorage.com/forge-ci-artifacts/soldr/1234/1/macos-arm64.tar?"
+        ));
+        assert!(part_url.contains("partNumber=3"));
+        assert!(part_url.contains("uploadId=mp-up-42"));
+        assert!(part_url.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
+        assert!(part_url.contains("X-Amz-SignedHeaders=host"));
+        assert!(part_url.contains("X-Amz-Signature="));
+        assert!(part_url.contains("X-Amz-Expires=600"));
     }
 
     #[test]

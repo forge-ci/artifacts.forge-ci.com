@@ -129,7 +129,7 @@ pub async fn run_janitor_sweep(
             }
             if !dry_run {
                 warn!(key = %entry.key, %reason, "janitor failing stalled artifact");
-                entry.mark_failed(reason);
+                entry.mark_failed_and_abort(reason).await;
             }
         }
 

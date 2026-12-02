@@ -8,7 +8,8 @@ use bytes::Bytes;
 use chrono::Utc;
 use forge_artifacts_core::memory_store::InMemoryObjectStore;
 use forge_artifacts_core::{
-    AdminSummaryResponse, ArtifactPhase, ArtifactRegistry, AuthConfig, DiskUsage, JanitorConfig,
+    AdminSummaryResponse, ArtifactPhase, ArtifactRegistry, AuthConfig, DirectR2CompleteRequest,
+    DirectR2CompletedPart, DirectR2InitRequest, DirectR2InitResponse, DiskUsage, JanitorConfig,
     JanitorReport, LeaseResponse, MultipartUploadInfo, OidcConfig, OidcExchange,
     OidcExchangeResponse, RegisterRequest, RegisterResponse, RegistryConfig, Role,
     ScopedTokenConfig, SweepRequest, UploadChunkResponse, UploadCompleteResponse,
@@ -2207,15 +2208,16 @@ async fn adv_20_chunked_upload_live_cut_through_and_r2_redirect() {
     assert_eq!(h.store.get_bytes(empty_key).unwrap(), Vec::<u8>::new());
 }
 
-/// 21. Duplicate chunk retry idempotency (`offset < written_bytes`), gap rejection (`409` with
-///     `expected_offset`), partial unaligned overlap rejection (`409`), and oversize `413` cleanup.
+/// 21. Duplicate chunk retry idempotency (`deduplicated: true`), out-of-order positional `pwrite`
+///     acceptance (Issue #2) with `409 Conflict` + `expected_offset` on `/v1/upload-complete`
+///     when an unclosed gap remains, and oversize `413` cleanup.
 #[tokio::test]
 async fn adv_21_chunked_upload_dedup_retry_and_offset_mismatch_409() {
     let h = TestHarness::start(|rcfg, _| {
         rcfg.max_artifact_bytes = 256 * 1024;
     })
     .await;
-    let payload = deterministic_payload(192 * 1024);
+    let payload = deterministic_payload(256 * 1024);
     let expected_sha = sha256_hex(&payload);
     let key = "soldr/2021/1/retry-dedup.tar";
 
@@ -2239,6 +2241,7 @@ async fn adv_21_chunked_upload_dedup_retry_and_offset_mismatch_409() {
     let chunk0 = &payload[0..64 * 1024];
     let chunk1 = &payload[64 * 1024..128 * 1024];
     let chunk2 = &payload[128 * 1024..192 * 1024];
+    let chunk3 = &payload[192 * 1024..256 * 1024];
 
     // Upload chunk 0 and chunk 1.
     let r0: UploadChunkResponse = h
@@ -2271,7 +2274,7 @@ async fn adv_21_chunked_upload_dedup_retry_and_offset_mismatch_409() {
     assert_eq!(r1.written_bytes, 128 * 1024);
     assert!(!r1.deduplicated);
 
-    // Duplicate retry of chunk 0 and chunk 1 -> 200 OK with deduplicated == true, no bytes appended!
+    // Duplicate retry of chunk 0 and chunk 1 -> 200 OK with deduplicated == true, no bytes duplicated!
     for (dup_off, dup_bytes) in [(0u64, chunk0), (64 * 1024, chunk1)] {
         let dup_resp = h
             .http
@@ -2288,37 +2291,37 @@ async fn adv_21_chunked_upload_dedup_retry_and_offset_mismatch_409() {
         assert_eq!(parsed.written_bytes, 128 * 1024);
     }
 
-    // Gap (offset > written_bytes) -> 409 Conflict with expected_offset == 128 KiB.
-    let gap_resp = h
+    // Out-of-order chunk 3 (offset 192 KiB > contiguous 128 KiB) is now accepted via positional pwrite,
+    // while `written_bytes` stays at the contiguous watermark (128 KiB) until gap [128 KiB, 192 KiB) closes!
+    let ooo_resp = h
         .http
         .post(h.url(&format!("/v1/upload-chunk/{key}")))
         .header("x-upload-id", &reg.upload_id)
         .header("x-upload-offset", (192 * 1024).to_string())
-        .body(chunk2.to_vec())
+        .body(chunk3.to_vec())
         .send()
         .await
         .unwrap();
-    assert_eq!(gap_resp.status(), StatusCode::CONFLICT);
-    let gap_json: serde_json::Value = gap_resp.json().await.unwrap();
+    assert_eq!(ooo_resp.status(), StatusCode::OK);
+    let ooo_parsed: UploadChunkResponse = ooo_resp.json().await.unwrap();
+    assert!(!ooo_parsed.deduplicated);
+    assert_eq!(ooo_parsed.written_bytes, 128 * 1024);
+
+    // Calling `/v1/upload-complete` with an unclosed gap returns 409 Conflict with expected_offset == 128 KiB
+    // and keeps the session alive so the client can fill the missing chunk!
+    let gap_comp = h
+        .http
+        .post(h.url(&format!("/v1/upload-complete/{key}")))
+        .header("x-upload-id", &reg.upload_id)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gap_comp.status(), StatusCode::CONFLICT);
+    let gap_json: serde_json::Value = gap_comp.json().await.unwrap();
     assert_eq!(gap_json["code"], "offset_mismatch");
     assert_eq!(gap_json["expected_offset"], 128 * 1024);
 
-    // Partial unaligned overlap (offset=96 KiB, len=64 KiB -> ends at 160 KiB > 128 KiB) -> 409!
-    let overlap_resp = h
-        .http
-        .post(h.url(&format!("/v1/upload-chunk/{key}")))
-        .header("x-upload-id", &reg.upload_id)
-        .header("x-upload-offset", (96 * 1024).to_string())
-        .body(vec![0u8; 64 * 1024])
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(overlap_resp.status(), StatusCode::CONFLICT);
-    let overlap_json: serde_json::Value = overlap_resp.json().await.unwrap();
-    assert_eq!(overlap_json["code"], "offset_mismatch");
-    assert_eq!(overlap_json["expected_offset"], 128 * 1024);
-
-    // Now upload final chunk 2 at exact expected offset -> complete -> verify exact R2 payload!
+    // Now upload missing chunk 2 at expected_offset (128 KiB) -> closes gap -> contiguous jumps to 256 KiB!
     let r2: UploadChunkResponse = h
         .http
         .post(h.url(&format!("/v1/upload-chunk/{key}")))
@@ -2331,7 +2334,7 @@ async fn adv_21_chunked_upload_dedup_retry_and_offset_mismatch_409() {
         .json()
         .await
         .unwrap();
-    assert_eq!(r2.written_bytes, 192 * 1024);
+    assert_eq!(r2.written_bytes, 256 * 1024);
     assert!(!r2.deduplicated);
 
     let comp: UploadCompleteResponse = h
@@ -2556,6 +2559,1100 @@ async fn adv_23_abandoned_chunked_upload_reaped_by_stall_timeout_wakes_readers()
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert_eq!(h.spool_file_count(), 0);
+}
+
+/// 24. Issue #2: Out-of-order concurrent chunks (chunk 2 -> chunk 0 -> chunk 1) stream live
+///     to a stalled downloader strictly up to `contiguous_bytes`, verify exact gap-closing SHA-256,
+///     reject `/v1/upload-complete` with `409 Conflict` (`expected_offset: contiguous_bytes`) while
+///     a gap exists, and handle 4-way parallel pipelined chunks cleanly!
+#[tokio::test]
+async fn adv_24_out_of_order_concurrent_chunks_stream_live_and_gap_409_on_complete() {
+    let h = TestHarness::start(|_, _| {}).await;
+    let payload = deterministic_payload(192 * 1024);
+    let expected_sha = sha256_hex(&payload);
+    let key = "soldr/2024/1/ooo-stream.tar";
+
+    // 1. Register artifact (Pending) and attach stalled downloader BEFORE byte 0.
+    let reg: RegisterResponse = h
+        .http
+        .post(h.url("/v1/artifacts/register"))
+        .json(&RegisterRequest {
+            key: key.into(),
+            expected_size: Some(payload.len() as u64),
+            expected_sha256: Some(expected_sha.clone()),
+            ttl_secs: Some(600),
+            content_type: Some("application/x-tar".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let dl_client = h.http.clone();
+    let dl_url = h.url(&format!("/v1/artifacts/{key}"));
+    let (first_chunk_tx, first_chunk_rx) = tokio::sync::oneshot::channel::<usize>();
+    let dl_task = tokio::spawn(async move {
+        let resp = dl_client.get(&dl_url).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("x-artifact-mode").unwrap(),
+            "stream-spool"
+        );
+        let mut stream = resp.bytes_stream();
+        let mut out = Vec::new();
+        let mut tx_opt = Some(first_chunk_tx);
+        while let Some(item) = stream.next().await {
+            let chunk = item.unwrap();
+            out.extend_from_slice(&chunk);
+            if out.len() >= 64 * 1024 {
+                if let Some(tx) = tx_opt.take() {
+                    let _ = tx.send(out.len());
+                }
+            }
+        }
+        out
+    });
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let chunk0 = &payload[0..64 * 1024];
+    let chunk1 = &payload[64 * 1024..128 * 1024];
+    let chunk2 = &payload[128 * 1024..192 * 1024];
+
+    // 2. Send chunk 2 FIRST (out-of-order while Pending)!
+    //    Accepted via positional `pwrite`, but `written_bytes` watermark MUST stay at 0!
+    let r2: UploadChunkResponse = h
+        .http
+        .post(h.url(&format!("/v1/upload-chunk/{key}")))
+        .header("x-upload-id", &reg.upload_id)
+        .header("x-upload-offset", (128 * 1024).to_string())
+        .body(chunk2.to_vec())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r2.written_bytes, 0);
+    assert!(!r2.deduplicated);
+
+    // Calling `/v1/upload-complete` with missing prefix [0, 128 KiB) -> 409 with expected_offset == 0.
+    let gap0 = h
+        .http
+        .post(h.url(&format!("/v1/upload-complete/{key}")))
+        .header("x-upload-id", &reg.upload_id)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gap0.status(), StatusCode::CONFLICT);
+    let gap0_json: serde_json::Value = gap0.json().await.unwrap();
+    assert_eq!(gap0_json["code"], "offset_mismatch");
+    assert_eq!(gap0_json["expected_offset"], 0);
+
+    // 3. Send chunk 0 -> contiguous watermark jumps to 64 KiB and wakes stalled downloader immediately!
+    let r0: UploadChunkResponse = h
+        .http
+        .post(h.url(&format!("/v1/upload-chunk/{key}")))
+        .header("x-upload-id", &reg.upload_id)
+        .header("x-upload-offset", "0")
+        .body(chunk0.to_vec())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r0.written_bytes, 64 * 1024);
+    assert!(!r0.deduplicated);
+
+    let first_bytes = tokio::time::timeout(Duration::from_secs(3), first_chunk_rx)
+        .await
+        .expect("downloader did not wake immediately after chunk 0 arrived")
+        .unwrap();
+    assert_eq!(first_bytes, 64 * 1024);
+
+    // Calling `/v1/upload-complete` with gap [64 KiB, 128 KiB) -> 409 with expected_offset == 64 KiB.
+    let gap1 = h
+        .http
+        .post(h.url(&format!("/v1/upload-complete/{key}")))
+        .header("x-upload-id", &reg.upload_id)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gap1.status(), StatusCode::CONFLICT);
+    let gap1_json: serde_json::Value = gap1.json().await.unwrap();
+    assert_eq!(gap1_json["code"], "offset_mismatch");
+    assert_eq!(gap1_json["expected_offset"], 64 * 1024);
+
+    // 4. Send chunk 1 -> closes gap! Contiguous jumps straight to 192 KiB, gap-closing SHA-256
+    //    hashes [64 KiB..192 KiB), and downloader immediately receives chunks 1 + 2!
+    let r1: UploadChunkResponse = h
+        .http
+        .post(h.url(&format!("/v1/upload-chunk/{key}")))
+        .header("x-upload-id", &reg.upload_id)
+        .header("x-upload-offset", (64 * 1024).to_string())
+        .body(chunk1.to_vec())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r1.written_bytes, 192 * 1024);
+    assert!(!r1.deduplicated);
+
+    // 5. Finalize -> exact SHA-256 & byte-exact download + R2 commit!
+    let comp: UploadCompleteResponse = h
+        .http
+        .post(h.url(&format!("/v1/upload-complete/{key}")))
+        .header("x-upload-id", &reg.upload_id)
+        .header("x-artifact-sha256", &expected_sha)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(comp.state, ArtifactPhase::Ready);
+    assert_eq!(comp.size_bytes, payload.len() as u64);
+    assert_eq!(comp.sha256, expected_sha);
+
+    let streamed = tokio::time::timeout(Duration::from_secs(5), dl_task)
+        .await
+        .expect("downloader timed out")
+        .unwrap();
+    assert_eq!(streamed, payload);
+    assert_eq!(h.store.get_bytes(key).unwrap(), payload);
+
+    // 6. Parallel 4-way pipelined upload: fire all 4 chunks concurrently via tokio::join!
+    let par_payload = deterministic_payload(512 * 1024);
+    let par_sha = sha256_hex(&par_payload);
+    let par_key = "soldr/2024/1/parallel-4way.tar";
+    let par_reg: RegisterResponse = h
+        .http
+        .post(h.url("/v1/artifacts/register"))
+        .json(&RegisterRequest {
+            key: par_key.into(),
+            expected_size: Some(par_payload.len() as u64),
+            expected_sha256: Some(par_sha.clone()),
+            ttl_secs: Some(600),
+            content_type: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mut futs = Vec::new();
+    for i in (0..4usize).rev() {
+        let off = i * 128 * 1024;
+        let slice = par_payload[off..off + 128 * 1024].to_vec();
+        let client = h.http.clone();
+        let url = h.url(&format!("/v1/upload-chunk/{par_key}"));
+        let uid = par_reg.upload_id.clone();
+        futs.push(tokio::spawn(async move {
+            let resp = client
+                .post(&url)
+                .header("x-upload-id", &uid)
+                .header("x-upload-offset", off.to_string())
+                .body(slice)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }));
+    }
+    for f in futs {
+        f.await.unwrap();
+    }
+
+    let par_comp: UploadCompleteResponse = h
+        .http
+        .post(h.url(&format!("/v1/upload-complete/{par_key}")))
+        .header("x-upload-id", &par_reg.upload_id)
+        .header("x-artifact-sha256", &par_sha)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(par_comp.sha256, par_sha);
+    assert_eq!(h.store.get_bytes(par_key).unwrap(), par_payload);
+}
+
+/// 25. Issue #1: Stream-through R2 multipart upload dispatches parts *during* chunk ingest before
+///     `/v1/upload-complete`, retries transient `UploadPart` 503s with backoff, cleanly aborts
+///     in-progress R2 multipart on `422` SHA-256 mismatch and on dead-man janitor stall timeout!
+#[tokio::test]
+async fn adv_25_stream_through_r2_multipart_during_ingest_retry_and_abort_on_failure() {
+    let h = TestHarness::start(|rcfg, _| {
+        rcfg.r2_part_size = 64 * 1024; // 64 KiB parts for fast deterministic testing
+        rcfg.r2_max_concurrent_parts = 3;
+        rcfg.r2_commit_retries = 3;
+        rcfg.r2_commit_retry_backoff = Duration::from_millis(10);
+        rcfg.upload_stall_timeout = Duration::from_millis(150);
+    })
+    .await;
+
+    // 1. 220 KiB payload uploaded in 4 x 55 KiB chunks:
+    //    - Parts 1 (0..64K), 2 (64..128K), 3 (128..192K) MUST stream to R2 BEFORE `/v1/upload-complete`!
+    //    - Only the 28 KiB tail (part 4) uploads at `/v1/upload-complete`!
+    let payload = deterministic_payload(220 * 1024);
+    let expected_sha = sha256_hex(&payload);
+    let key = "soldr/2025/1/stream-through.tar";
+
+    let reg: RegisterResponse = h
+        .http
+        .post(h.url("/v1/artifacts/register"))
+        .json(&RegisterRequest {
+            key: key.into(),
+            expected_size: Some(payload.len() as u64),
+            expected_sha256: Some(expected_sha.clone()),
+            ttl_secs: Some(600),
+            content_type: Some("application/x-tar".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Chunk 0 (55 KiB < 64 KiB): multipart not yet started.
+    let r0 = h
+        .http
+        .post(h.url(&format!("/v1/upload-chunk/{key}")))
+        .header("x-upload-id", &reg.upload_id)
+        .header("x-upload-offset", "0")
+        .body(payload[0..55 * 1024].to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r0.status(), StatusCode::OK);
+    assert_eq!(h.store.active_multipart_count(), 0);
+
+    // Chunk 1 (55..110 KiB >= 64 KiB): lazily starts R2 multipart and dispatches Part 1 live!
+    let r1 = h
+        .http
+        .post(h.url(&format!("/v1/upload-chunk/{key}")))
+        .header("x-upload-id", &reg.upload_id)
+        .header("x-upload-offset", (55 * 1024).to_string())
+        .body(payload[55 * 1024..110 * 1024].to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+
+    // Verify Part 1 landed in R2 *during* ingest (before `/v1/upload-complete`)!
+    for _ in 0..40 {
+        if h.store.active_multipart_part_count(key) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        h.store.active_multipart_part_count(key),
+        1,
+        "Part 1 must upload to R2 during chunk ingest before /v1/upload-complete"
+    );
+
+    // Inject 2 transient R2 UploadPart 503 errors; stream-through retries must recover!
+    h.store.set_fail_next_upload_parts(2);
+
+    // Chunks 2 & 3 bring total to 220 KiB -> Parts 2 & 3 stream to R2 live!
+    let r2 = h
+        .http
+        .post(h.url(&format!("/v1/upload-chunk/{key}")))
+        .header("x-upload-id", &reg.upload_id)
+        .header("x-upload-offset", (110 * 1024).to_string())
+        .body(payload[110 * 1024..165 * 1024].to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+
+    let r3 = h
+        .http
+        .post(h.url(&format!("/v1/upload-chunk/{key}")))
+        .header("x-upload-id", &reg.upload_id)
+        .header("x-upload-offset", (165 * 1024).to_string())
+        .body(payload[165 * 1024..220 * 1024].to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+
+    // Wait for Parts 1, 2, 3 to finish uploading to R2 BEFORE `/v1/upload-complete`!
+    for _ in 0..60 {
+        if h.store.active_multipart_part_count(key) >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        h.store.active_multipart_part_count(key),
+        3,
+        "All 3 full 64 KiB parts must upload before /v1/upload-complete"
+    );
+
+    // Finalize: uploads only the 28 KiB tail (part 4) and completes multipart!
+    let comp_resp = h
+        .http
+        .post(h.url(&format!("/v1/upload-complete/{key}")))
+        .header("x-upload-id", &reg.upload_id)
+        .header("x-artifact-sha256", &expected_sha)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(comp_resp.status(), StatusCode::OK);
+    let comp: UploadCompleteResponse = comp_resp.json().await.unwrap();
+    assert_eq!(comp.state, ArtifactPhase::Ready);
+    assert_eq!(comp.size_bytes, payload.len() as u64);
+    assert_eq!(comp.sha256, expected_sha);
+
+    assert_eq!(
+        h.store.put_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "stream-through multipart must not fall back to single put_file"
+    );
+    assert_eq!(
+        h.store
+            .complete_multipart_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    // 4 real parts + 2 injected 503 failures = 6 upload_part attempts total!
+    assert_eq!(
+        h.store
+            .upload_part_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        6
+    );
+    assert_eq!(h.store.active_multipart_count(), 0);
+    assert_eq!(h.store.get_bytes(key).unwrap(), payload);
+
+    // 2. SHA-256 mismatch (`422`) MUST abort the in-progress R2 multipart upload cleanly!
+    let bad_key = "soldr/2025/1/corrupt-mp.tar";
+    let bad_reg: RegisterResponse = h
+        .http
+        .post(h.url("/v1/artifacts/register"))
+        .json(&RegisterRequest {
+            key: bad_key.into(),
+            expected_size: Some(128 * 1024),
+            expected_sha256: Some("0".repeat(64)),
+            ttl_secs: Some(600),
+            content_type: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let b0 = h
+        .http
+        .post(h.url(&format!("/v1/upload-chunk/{bad_key}")))
+        .header("x-upload-id", &bad_reg.upload_id)
+        .header("x-upload-offset", "0")
+        .body(vec![0x42u8; 128 * 1024])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(b0.status(), StatusCode::OK);
+    assert_eq!(h.store.active_multipart_count(), 1);
+
+    let aborts_before = h
+        .store
+        .abort_multipart_calls
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let bad_comp = h
+        .http
+        .post(h.url(&format!("/v1/upload-complete/{bad_key}")))
+        .header("x-upload-id", &bad_reg.upload_id)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_comp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        h.store.active_multipart_count(),
+        0,
+        "422 mismatch must abort in-progress R2 multipart upload!"
+    );
+    assert_eq!(
+        h.store
+            .abort_multipart_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        aborts_before + 1
+    );
+    assert!(h.store.get_bytes(bad_key).is_none());
+
+    // 3. Dead-man stall timeout in janitor MUST abort abandoned stream-through R2 multipart!
+    let stalled_key = "soldr/2025/1/stalled-mp.tar";
+    let stalled_reg: RegisterResponse = h
+        .http
+        .post(h.url("/v1/artifacts/register"))
+        .json(&RegisterRequest {
+            key: stalled_key.into(),
+            expected_size: Some(256 * 1024),
+            expected_sha256: None,
+            ttl_secs: Some(600),
+            content_type: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let s0 = h
+        .http
+        .post(h.url(&format!("/v1/upload-chunk/{stalled_key}")))
+        .header("x-upload-id", &stalled_reg.upload_id)
+        .header("x-upload-offset", "0")
+        .body(vec![0x99u8; 96 * 1024])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(s0.status(), StatusCode::OK);
+    assert_eq!(h.store.active_multipart_count(), 1);
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let aborts_before_janitor = h
+        .store
+        .abort_multipart_calls
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let sweep = h
+        .http
+        .post(h.url("/v1/admin/janitor/sweep"))
+        .json(&SweepRequest {
+            dry_run: false,
+            include_r2: Some(false),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sweep.status(), StatusCode::OK);
+    assert_eq!(
+        h.store.active_multipart_count(),
+        0,
+        "janitor stall reap must abort in-progress R2 multipart upload!"
+    );
+    assert_eq!(
+        h.store
+            .abort_multipart_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        aborts_before_janitor + 1
+    );
+}
+
+/// 26. Issue #4: Hybrid direct-to-R2 presigned multipart endpoints (`POST /v1/direct-r2/init/{*key}`
+///     + `POST /v1/direct-r2/complete/{*key}`):
+///     - Small artifacts (`< direct_r2_min_bytes`) fall back to `relay_chunked`.
+///     - Artifacts with an active `stream_lease` waiter fall back to `relay_chunked`.
+///     - Large artifacts with no waiter upload directly to presigned R2 `UploadPart` URLs with
+///       ZERO bytes touching Render spool disk, then complete via HEAD verification to `Ready`!
+///     - Auth prefix isolation (`403`) and `max_artifact_bytes` (`413`) are enforced.
+#[tokio::test]
+async fn adv_26_hybrid_direct_r2_presigned_multipart_and_relay_fallback() {
+    let tmp = TempDir::new().unwrap();
+
+    // Spin up a real local mock R2 HTTP server wired directly to `InMemoryObjectStore` so
+    // presigned PUT UploadPart URLs upload bytes over HTTP and return real ETags!
+    #[derive(serde::Deserialize)]
+    struct MockR2Query {
+        #[serde(rename = "uploadId")]
+        upload_id: Option<String>,
+        #[serde(rename = "partNumber")]
+        part_number: Option<u32>,
+    }
+
+    let r2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let r2_addr = r2_listener.local_addr().unwrap();
+    let store = Arc::new(InMemoryObjectStore::new(format!(
+        "http://{r2_addr}/forge-ci-artifacts"
+    )));
+    let s_put = store.clone();
+    let s_get = store.clone();
+    let r2_router = axum::Router::new().route(
+        "/forge-ci-artifacts/{*key}",
+        axum::routing::put(
+            move |axum::extract::Path(key): axum::extract::Path<String>,
+                  axum::extract::Query(q): axum::extract::Query<MockR2Query>,
+                  body: Bytes| {
+                let st = s_put.clone();
+                async move {
+                    let uid = q.upload_id.expect("uploadId");
+                    let pnum = q.part_number.expect("partNumber");
+                    let etag = forge_artifacts_core::ObjectStore::upload_part(
+                        st.as_ref(),
+                        &key,
+                        &uid,
+                        pnum,
+                        body,
+                    )
+                    .await
+                    .unwrap();
+                    axum::response::Response::builder()
+                        .status(axum::http::StatusCode::OK)
+                        .header("etag", etag)
+                        .body(axum::body::Body::empty())
+                        .unwrap()
+                }
+            },
+        )
+        .get(
+            move |axum::extract::Path(key): axum::extract::Path<String>| {
+                let st = s_get.clone();
+                async move {
+                    match st.get_bytes(&key) {
+                        Some(b) => (axum::http::StatusCode::OK, b),
+                        None => (axum::http::StatusCode::NOT_FOUND, Vec::new()),
+                    }
+                }
+            },
+        ),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(r2_listener, r2_router).await;
+    });
+
+    let auth = AuthConfig::from_raw_tokens(vec!["up-tok".into()], vec!["dl-tok".into()], vec![])
+        .with_scoped_tokens(vec![ScopedTokenConfig {
+            token: "soldr-tok".into(),
+            role: Role::Upload,
+            key_prefixes: Some(vec!["soldr/".into()]),
+            subject: Some("soldr".into()),
+        }]);
+    let rcfg = RegistryConfig {
+        spool_dir: tmp.path().join("spool"),
+        max_artifact_bytes: 512 * 1024,
+        r2_part_size: 64 * 1024,
+        direct_r2_min_bytes: 128 * 1024,
+        ..Default::default()
+    };
+    let registry = Arc::new(ArtifactRegistry::new(rcfg, store.clone()).await.unwrap());
+    let state = AppState {
+        registry,
+        auth: Arc::new(auth),
+        janitor: JanitorConfig::default(),
+    };
+    let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = srv_listener.local_addr().unwrap();
+    let serve_state = state.clone();
+    tokio::spawn(async move {
+        let _ = serve_on_listener(srv_listener, serve_state).await;
+    });
+    let base = format!("http://{srv_addr}");
+    let http = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap();
+
+    // 1. Auth prefix isolation (`403`) & oversize (`413`) on /v1/direct-r2/init.
+    let forbidden = http
+        .post(format!("{base}/v1/direct-r2/init/other-repo/1/a.tar"))
+        .bearer_auth("soldr-tok")
+        .json(&DirectR2InitRequest {
+            size_bytes: 200 * 1024,
+            sha256: None,
+            content_type: None,
+            ttl_secs: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+    let too_big = http
+        .post(format!("{base}/v1/direct-r2/init/soldr/1/huge.tar"))
+        .bearer_auth("soldr-tok")
+        .json(&DirectR2InitRequest {
+            size_bytes: 1024 * 1024,
+            sha256: None,
+            content_type: None,
+            ttl_secs: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 2. Small artifact (< direct_r2_min_bytes) returns `relay_chunked`.
+    let small_resp: DirectR2InitResponse = http
+        .post(format!("{base}/v1/direct-r2/init/soldr/2026/1/small.tar"))
+        .bearer_auth("soldr-tok")
+        .json(&DirectR2InitRequest {
+            size_bytes: 32 * 1024,
+            sha256: None,
+            content_type: None,
+            ttl_secs: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        matches!(small_resp, DirectR2InitResponse::RelayChunked { .. }),
+        "small artifact must fall back to relay_chunked"
+    );
+
+    // 3. Active `stream_lease` waiter attached -> returns `relay_chunked`!
+    let waiter_key = "soldr/2026/1/has-waiter.tar";
+    let reg_waiter: RegisterResponse = http
+        .post(format!("{base}/v1/artifacts/register"))
+        .bearer_auth("soldr-tok")
+        .json(&RegisterRequest {
+            key: waiter_key.into(),
+            expected_size: Some(200 * 1024),
+            expected_sha256: None,
+            ttl_secs: Some(600),
+            content_type: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let lease_waiter: LeaseResponse = http
+        .post(format!("{base}/v1/lease/{waiter_key}"))
+        .bearer_auth("dl-tok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(lease_waiter, LeaseResponse::StreamLease { .. }));
+
+    let waiter_init: DirectR2InitResponse = http
+        .post(format!("{base}/v1/direct-r2/init/{waiter_key}"))
+        .bearer_auth("soldr-tok")
+        .json(&DirectR2InitRequest {
+            size_bytes: 200 * 1024,
+            sha256: None,
+            content_type: None,
+            ttl_secs: Some(600),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    match waiter_init {
+        DirectR2InitResponse::RelayChunked { upload_id, .. } => {
+            assert_eq!(upload_id.as_deref(), Some(reg_waiter.upload_id.as_str()));
+        }
+        other => panic!("expected RelayChunked when waiter attached, got {other:?}"),
+    }
+
+    // 4. Full direct-to-R2 presigned multipart flow (200 KiB, 4 parts, ZERO bytes touch server spool)!
+    let payload = deterministic_payload(200 * 1024);
+    let expected_sha = sha256_hex(&payload);
+    let direct_key = "soldr/2026/1/direct-upload.tar";
+
+    let init_resp: DirectR2InitResponse = http
+        .post(format!("{base}/v1/direct-r2/init/{direct_key}"))
+        .bearer_auth("soldr-tok")
+        .json(&DirectR2InitRequest {
+            size_bytes: payload.len() as u64,
+            sha256: Some(expected_sha.clone()),
+            content_type: Some("application/x-tar".into()),
+            ttl_secs: Some(600),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let (upload_id, parts) = match init_resp {
+        DirectR2InitResponse::DirectR2 {
+            upload_id,
+            part_size,
+            parts,
+            ..
+        } => {
+            assert_eq!(part_size, 64 * 1024);
+            assert_eq!(parts.len(), 4);
+            (upload_id, parts)
+        }
+        other => panic!("expected DirectR2, got {other:?}"),
+    };
+
+    // Upload all 4 parts concurrently straight to the presigned mock-R2 URLs!
+    let mut upload_futs = Vec::new();
+    for p in parts {
+        let client = http.clone();
+        let slice = payload[p.offset as usize..(p.offset + p.size) as usize].to_vec();
+        upload_futs.push(tokio::spawn(async move {
+            let resp = client.put(&p.url).body(slice).send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let etag = resp
+                .headers()
+                .get("etag")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            DirectR2CompletedPart {
+                part_number: p.part_number,
+                etag,
+            }
+        }));
+    }
+    let mut completed_parts = Vec::new();
+    for f in upload_futs {
+        completed_parts.push(f.await.unwrap());
+    }
+
+    // Verify ZERO spool files were ever created on the server!
+    let spool_count = std::fs::read_dir(&state.registry.config.spool_dir)
+        .unwrap()
+        .count();
+    assert_eq!(
+        spool_count, 0,
+        "direct-R2 must never touch local spool disk"
+    );
+
+    // Complete direct-R2 upload -> HEAD verification -> Ready!
+    let comp_resp = http
+        .post(format!("{base}/v1/direct-r2/complete/{direct_key}"))
+        .bearer_auth("soldr-tok")
+        .json(&DirectR2CompleteRequest {
+            upload_id: upload_id.clone(),
+            parts: completed_parts,
+            sha256: Some(expected_sha.clone()),
+            size_bytes: Some(payload.len() as u64),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(comp_resp.status(), StatusCode::OK);
+    let comp: UploadCompleteResponse = comp_resp.json().await.unwrap();
+    assert_eq!(comp.state, ArtifactPhase::Ready);
+    assert_eq!(comp.size_bytes, payload.len() as u64);
+    assert_eq!(comp.sha256, expected_sha);
+
+    // Subsequent GET returns 302 redirect straight to R2 and serves byte-exact payload!
+    let get_resp = http
+        .get(format!("{base}/v1/artifacts/{direct_key}"))
+        .bearer_auth("dl-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::FOUND);
+    let r2_loc = get_resp
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let fetched = http
+        .get(&r2_loc)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(fetched.as_ref(), payload.as_slice());
+    assert_eq!(
+        std::fs::read_dir(&state.registry.config.spool_dir)
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+/// Reproducible benchmark harness comparing (1) sequential chunked + deferred R2 commit,
+/// (2) 4-way pipelined positional pwrite + stream-through R2 multipart (#1+#2), and
+/// (3) hybrid direct-to-R2 presigned multipart (#4) on a 32 MiB artifact with simulated
+/// R2 per-part upload latency (80ms) and WAN RTT (25ms).
+///
+/// Run with:
+/// `cargo test --release -p forge-artifacts-server --test adversarial bench_compare_upload_paths -- --ignored --nocapture`
+#[tokio::test]
+#[ignore]
+async fn bench_compare_upload_paths() {
+    let payload_len = 32 * 1024 * 1024; // 32 MiB
+    let chunk_size = 4 * 1024 * 1024; // 4 MiB chunks (8 chunks)
+    let r2_part_size = 8 * 1024 * 1024; // 8 MiB R2 parts (4 parts)
+    let r2_part_delay = Duration::from_millis(80);
+    let payload = deterministic_payload(payload_len);
+    let sha = sha256_hex(&payload);
+
+    // 1. Simulated v0.3.0 baseline: sequential chunks + deferred R2 commit at /v1/upload-complete
+    //    (r2_part_size set > payload so multipart doesn't start early; put_delay = 4 * 80ms = 320ms).
+    let h_base = TestHarness::start(|rcfg, _| {
+        rcfg.r2_part_size = 64 * 1024 * 1024; // defer R2 upload to /v1/upload-complete
+    })
+    .await;
+    h_base.store.set_put_delay(r2_part_delay * 4);
+    let t0 = Instant::now();
+    let reg_b: RegisterResponse = h_base
+        .http
+        .post(h_base.url("/v1/artifacts/register"))
+        .json(&RegisterRequest {
+            key: "bench/base.tar".into(),
+            expected_size: Some(payload_len as u64),
+            expected_sha256: Some(sha.clone()),
+            ttl_secs: Some(600),
+            content_type: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for (idx, chunk) in payload.chunks(chunk_size).enumerate() {
+        let off = idx * chunk_size;
+        tokio::time::sleep(Duration::from_millis(25)).await; // simulated WAN RTT
+        let r = h_base
+            .http
+            .post(h_base.url("/v1/upload-chunk/bench/base.tar"))
+            .header("x-upload-id", &reg_b.upload_id)
+            .header("x-upload-offset", off.to_string())
+            .body(chunk.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+    let t_before_comp_b = t0.elapsed();
+    let c_b = h_base
+        .http
+        .post(h_base.url("/v1/upload-complete/bench/base.tar"))
+        .header("x-upload-id", &reg_b.upload_id)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(c_b.status(), StatusCode::OK);
+    let base_total = t0.elapsed();
+    let base_complete_tail = base_total - t_before_comp_b;
+
+    // 2. v0.4.0 pipelined 4-way concurrent pwrite + stream-through R2 multipart (#1 + #2).
+    let h_pipe = TestHarness::start(|rcfg, _| {
+        rcfg.r2_part_size = r2_part_size;
+        rcfg.r2_max_concurrent_parts = 3;
+    })
+    .await;
+    h_pipe.store.set_upload_part_delay(r2_part_delay);
+    let t1 = Instant::now();
+    let reg_p: RegisterResponse = h_pipe
+        .http
+        .post(h_pipe.url("/v1/artifacts/register"))
+        .json(&RegisterRequest {
+            key: "bench/pipe.tar".into(),
+            expected_size: Some(payload_len as u64),
+            expected_sha256: Some(sha.clone()),
+            ttl_secs: Some(600),
+            content_type: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sem = Arc::new(tokio::sync::Semaphore::new(4));
+    let mut futs = Vec::new();
+    for (idx, chunk) in payload.chunks(chunk_size).enumerate() {
+        let permit = sem.clone().acquire_owned().await.unwrap();
+        let off = idx * chunk_size;
+        let data = chunk.to_vec();
+        let client = h_pipe.http.clone();
+        let url = h_pipe.url("/v1/upload-chunk/bench/pipe.tar");
+        let uid = reg_p.upload_id.clone();
+        futs.push(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await; // simulated WAN RTT
+            let r = client
+                .post(&url)
+                .header("x-upload-id", &uid)
+                .header("x-upload-offset", off.to_string())
+                .body(data)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            drop(permit);
+        }));
+    }
+    for f in futs {
+        f.await.unwrap();
+    }
+    let t_before_comp_p = t1.elapsed();
+    let c_p = h_pipe
+        .http
+        .post(h_pipe.url("/v1/upload-complete/bench/pipe.tar"))
+        .header("x-upload-id", &reg_p.upload_id)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(c_p.status(), StatusCode::OK);
+    let pipe_total = t1.elapsed();
+    let pipe_complete_tail = pipe_total - t_before_comp_p;
+
+    // 3. v0.4.0 hybrid direct-to-R2 presigned multipart (#4): 4 concurrent 8 MiB parts directly to R2.
+    #[derive(serde::Deserialize)]
+    struct BenchR2Q {
+        #[serde(rename = "uploadId")]
+        upload_id: String,
+        #[serde(rename = "partNumber")]
+        part_number: u32,
+    }
+    let r2_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let r2_a = r2_l.local_addr().unwrap();
+    let d_store = Arc::new(InMemoryObjectStore::new(format!(
+        "http://{r2_a}/forge-ci-artifacts"
+    )));
+    d_store.set_upload_part_delay(r2_part_delay);
+    let ds_put = d_store.clone();
+    let r2_r = axum::Router::new()
+        .route(
+            "/forge-ci-artifacts/{*key}",
+            axum::routing::put(
+                move |axum::extract::Path(key): axum::extract::Path<String>,
+                      axum::extract::Query(q): axum::extract::Query<BenchR2Q>,
+                      body: Bytes| {
+                    let st = ds_put.clone();
+                    async move {
+                        let etag = forge_artifacts_core::ObjectStore::upload_part(
+                            st.as_ref(),
+                            &key,
+                            &q.upload_id,
+                            q.part_number,
+                            body,
+                        )
+                        .await
+                        .unwrap();
+                        axum::response::Response::builder()
+                            .status(axum::http::StatusCode::OK)
+                            .header("etag", etag)
+                            .body(axum::body::Body::empty())
+                            .unwrap()
+                    }
+                },
+            ),
+        )
+        .layer(axum::extract::DefaultBodyLimit::disable());
+    tokio::spawn(async move {
+        let _ = axum::serve(r2_l, r2_r).await;
+    });
+    let tmp = TempDir::new().unwrap();
+    let d_reg = Arc::new(
+        ArtifactRegistry::new(
+            RegistryConfig {
+                spool_dir: tmp.path().join("spool"),
+                r2_part_size,
+                direct_r2_min_bytes: r2_part_size,
+                ..Default::default()
+            },
+            d_store.clone(),
+        )
+        .await
+        .unwrap(),
+    );
+    let d_state = AppState {
+        registry: d_reg,
+        auth: Arc::new(AuthConfig::open_for_tests()),
+        janitor: JanitorConfig::default(),
+    };
+    let s_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s_a = s_l.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve_on_listener(s_l, d_state).await;
+    });
+    let d_base = format!("http://{s_a}");
+    let t2 = Instant::now();
+    let init: DirectR2InitResponse = h_base
+        .http
+        .post(format!("{d_base}/v1/direct-r2/init/bench/direct.tar"))
+        .json(&DirectR2InitRequest {
+            size_bytes: payload_len as u64,
+            sha256: Some(sha.clone()),
+            content_type: None,
+            ttl_secs: Some(600),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (uid, parts) = match init {
+        DirectR2InitResponse::DirectR2 {
+            upload_id, parts, ..
+        } => (upload_id, parts),
+        other => panic!("expected DirectR2, got {other:?}"),
+    };
+    let mut dfuts = Vec::new();
+    for p in parts {
+        let client = h_base.http.clone();
+        let slice = payload[p.offset as usize..(p.offset + p.size) as usize].to_vec();
+        dfuts.push(tokio::spawn(async move {
+            let r = client.put(&p.url).body(slice).send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            let etag = r
+                .headers()
+                .get("etag")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            DirectR2CompletedPart {
+                part_number: p.part_number,
+                etag,
+            }
+        }));
+    }
+    let mut cparts = Vec::new();
+    for f in dfuts {
+        cparts.push(f.await.unwrap());
+    }
+    let t_before_comp_d = t2.elapsed();
+    let c_d = h_base
+        .http
+        .post(format!("{d_base}/v1/direct-r2/complete/bench/direct.tar"))
+        .json(&DirectR2CompleteRequest {
+            upload_id: uid,
+            parts: cparts,
+            sha256: Some(sha),
+            size_bytes: Some(payload_len as u64),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(c_d.status(), StatusCode::OK);
+    let direct_total = t2.elapsed();
+    let direct_complete_tail = direct_total - t_before_comp_d;
+
+    eprintln!("=== 32 MiB Upload Path Benchmark (80ms/part R2 latency, 25ms WAN RTT) ===");
+    eprintln!(
+        "1. Baseline sequential + deferred R2 : total={:?}, complete_tail={:?}, spool_bytes={}",
+        base_total, base_complete_tail, payload_len
+    );
+    eprintln!(
+        "2. Pipelined 4x + stream-through R2  : total={:?}, complete_tail={:?}, spool_bytes={}",
+        pipe_total, pipe_complete_tail, payload_len
+    );
+    eprintln!(
+        "3. Direct-to-R2 presigned multipart  : total={:?}, complete_tail={:?}, spool_bytes=0",
+        direct_total, direct_complete_tail
+    );
 }
 
 fn tokio_stream_from_mpsc(

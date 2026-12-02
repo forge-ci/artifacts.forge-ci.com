@@ -129,6 +129,60 @@ pub struct UploadCompleteResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectR2InitRequest {
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectR2PartUrl {
+    pub part_number: u32,
+    pub offset: u64,
+    pub size: u64,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum DirectR2InitResponse {
+    RelayChunked {
+        key: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        upload_id: Option<String>,
+        reason: String,
+    },
+    DirectR2 {
+        key: String,
+        upload_id: String,
+        r2_upload_id: String,
+        part_size: u64,
+        parts: Vec<DirectR2PartUrl>,
+        expires_at: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectR2CompletedPart {
+    pub part_number: u32,
+    pub etag: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectR2CompleteRequest {
+    pub upload_id: String,
+    pub parts: Vec<DirectR2CompletedPart>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum LeaseResponse {
     RedirectR2 {

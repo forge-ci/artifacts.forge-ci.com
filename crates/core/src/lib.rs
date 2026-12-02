@@ -15,8 +15,10 @@ pub use oidc::{
     DEFAULT_OIDC_AUDIENCE, DEFAULT_OIDC_TOKEN_TTL_SECS,
 };
 pub use protocol::{
-    validate_artifact_key, validate_sha256_hex, ArtifactPhase, ByteRange, LeaseResponse,
-    RegisterRequest, RegisterResponse, SweepRequest, UploadChunkResponse, UploadCompleteResponse,
+    validate_artifact_key, validate_sha256_hex, ArtifactPhase, ByteRange, DirectR2CompleteRequest,
+    DirectR2CompletedPart, DirectR2InitRequest, DirectR2InitResponse, DirectR2PartUrl,
+    LeaseResponse, RegisterRequest, RegisterResponse, SweepRequest, UploadChunkResponse,
+    UploadCompleteResponse,
 };
 pub use r2::{
     MultipartUploadInfo, ObjectHead, ObjectListItem, ObjectStore, R2Config, R2ObjectStore,

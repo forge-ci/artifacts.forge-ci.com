@@ -20,8 +20,9 @@ use tracing::{error, info, warn};
 use forge_artifacts_core::{
     compute_service_alerts, run_janitor_sweep, validate_artifact_key, AdminSummaryResponse,
     ArtifactPhase, ArtifactRegistry, AuthConfig, AuthPrincipal, ByteRange, ChunkUploadParams,
-    JanitorConfig, OidcError, RegisterRequest, RegisterResponse, ResolveOutcome, Role,
-    SpoolByteStream, SpoolError, SweepRequest, UploadCompleteResponse,
+    DirectR2CompleteRequest, DirectR2InitRequest, JanitorConfig, OidcError, RegisterRequest,
+    RegisterResponse, ResolveOutcome, Role, SpoolByteStream, SpoolError, SweepRequest,
+    UploadCompleteResponse,
 };
 
 #[derive(Clone)]
@@ -182,6 +183,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/upload/{*key}", put(handle_upload))
         .route("/v1/upload-chunk/{*key}", post(handle_upload_chunk))
         .route("/v1/upload-complete/{*key}", post(handle_upload_complete))
+        .route("/v1/direct-r2/init/{*key}", post(handle_direct_r2_init))
+        .route(
+            "/v1/direct-r2/complete/{*key}",
+            post(handle_direct_r2_complete),
+        )
         .route("/v1/lease/{*key}", post(handle_lease))
         .route("/v1/stream/{*key}", get(handle_download))
         .route("/v1/artifacts/{*key}", get(handle_download))
@@ -923,6 +929,40 @@ async fn handle_upload_complete(
     match state
         .registry
         .complete_chunked_upload(&raw_key, upload_id_hdr, expected_size, expected_sha)
+        .await
+    {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => spool_err_to_response(e),
+    }
+}
+
+async fn handle_direct_r2_init(
+    State(state): State<AppState>,
+    Path(raw_key): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<DirectR2InitRequest>,
+) -> Response {
+    if let Err(resp) = require_key_access(&state.auth, &headers, Role::Upload, &raw_key) {
+        return resp;
+    }
+    match state.registry.init_direct_r2_upload(&raw_key, req).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => spool_err_to_response(e),
+    }
+}
+
+async fn handle_direct_r2_complete(
+    State(state): State<AppState>,
+    Path(raw_key): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<DirectR2CompleteRequest>,
+) -> Response {
+    if let Err(resp) = require_key_access(&state.auth, &headers, Role::Upload, &raw_key) {
+        return resp;
+    }
+    match state
+        .registry
+        .complete_direct_r2_upload(&raw_key, req)
         .await
     {
         Ok(resp) => Json(resp).into_response(),

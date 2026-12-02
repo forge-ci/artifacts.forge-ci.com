@@ -12,7 +12,7 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::io::ReaderStream;
 use tracing::{info, warn};
 
-use crate::daemon::{HandoffRequest, HandoffResponse};
+use crate::daemon::HandoffResponse;
 
 #[derive(Debug, Error)]
 pub enum ClientError {
@@ -95,8 +95,9 @@ impl ArtifactClient {
         })
     }
 
-    /// Hand off a file to the local runner uploader daemon (`POST /handoff`), falling back
-    /// to direct streaming upload to `artifacts.forge-ci.com` if `fallback_direct` is true.
+    /// Hand off a file to the local runner uploader daemon by streaming its body over HTTP
+    /// (`PUT /v1/handoff/{key}`), falling back to direct streaming upload to `artifacts.forge-ci.com`
+    /// if `fallback_direct` is true.
     pub async fn handoff(
         &self,
         daemon_url: Option<&str>,
@@ -107,27 +108,33 @@ impl ArtifactClient {
         fallback_direct: bool,
     ) -> Result<HandoffOutcome, ClientError> {
         if let Some(durl) = daemon_url {
-            let endpoint = format!("{}/handoff", durl.trim_end_matches('/'));
-            let req = HandoffRequest {
-                key: key.to_string(),
-                src_path: src_path.to_path_buf(),
-                ttl_secs,
-                content_type: Some("application/octet-stream".into()),
-                move_source,
-            };
-            match self
+            let meta = tokio::fs::metadata(src_path).await?;
+            let file = File::open(src_path).await?;
+            let stream = ReaderStream::with_capacity(file, 64 * 1024);
+            let endpoint = format!(
+                "{}/v1/handoff/{}",
+                durl.trim_end_matches('/'),
+                key.trim_start_matches('/')
+            );
+            let mut req = self
                 .r2_http
-                .post(&endpoint)
-                .timeout(Duration::from_secs(30))
-                .json(&req)
-                .send()
-                .await
-            {
+                .put(&endpoint)
+                .timeout(Duration::from_secs(600))
+                .header("content-type", "application/octet-stream")
+                .header("x-artifact-size", meta.len().to_string())
+                .body(reqwest::Body::wrap_stream(stream));
+            if let Some(ttl) = ttl_secs {
+                req = req.header("x-artifact-ttl-secs", ttl.to_string());
+            }
+            match req.send().await {
                 Ok(resp) if resp.status().is_success() => {
                     let parsed = resp
                         .json::<HandoffResponse>()
                         .await
                         .map_err(|e| ClientError::Http(e.to_string()))?;
+                    if move_source {
+                        let _ = tokio::fs::remove_file(src_path).await;
+                    }
                     return Ok(HandoffOutcome::Daemon(parsed));
                 }
                 Ok(resp) => {

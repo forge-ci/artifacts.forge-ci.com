@@ -17,6 +17,7 @@ forge-artifacts-core = { path = "../core" }
 futures.workspace = true
 hex.workspace = true
 http.workspace = true
+http-body-util.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

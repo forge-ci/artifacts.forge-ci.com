@@ -1,15 +1,18 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Body;
 use axum::extract::{Path as AxumPath, State};
-use axum::http::StatusCode;
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use forge_artifacts_core::{validate_artifact_key, RegisterRequest, RegisterResponse};
+use http_body_util::BodyExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -38,6 +41,9 @@ pub struct DaemonConfig {
     pub initial_retry_backoff: Duration,
     /// Optional artificial per-chunk delay for testing slow/trickle uploads.
     pub test_chunk_delay: Option<Duration>,
+    /// Allow legacy filesystem-path handoff (`POST /handoff`). Disabled by default when bound to
+    /// non-loopback addresses (e.g. `docker0`) to prevent cross-container host file exfiltration.
+    pub allow_path_handoff: bool,
 }
 
 impl DaemonConfig {
@@ -55,6 +61,7 @@ impl DaemonConfig {
             max_retries: 8,
             initial_retry_backoff: Duration::from_secs(1),
             test_chunk_delay: None,
+            allow_path_handoff: true,
         }
     }
 }
@@ -115,6 +122,52 @@ pub struct DaemonState {
     pub http: Client,
     pub jobs: Arc<RwLock<HashMap<String, JobRecord>>>,
     pub sem: Arc<Semaphore>,
+    in_flight_bytes: Arc<AtomicU64>,
+}
+
+struct InFlightBytesGuard {
+    counter: Arc<AtomicU64>,
+    tracked: u64,
+}
+
+impl InFlightBytesGuard {
+    fn new(counter: Arc<AtomicU64>) -> Self {
+        Self {
+            counter,
+            tracked: 0,
+        }
+    }
+
+    fn add(&mut self, n: u64) {
+        self.counter.fetch_add(n, Ordering::Relaxed);
+        self.tracked = self.tracked.saturating_add(n);
+    }
+}
+
+impl Drop for InFlightBytesGuard {
+    fn drop(&mut self) {
+        if self.tracked > 0 {
+            let mut cur = self.counter.load(Ordering::Relaxed);
+            while let Err(next) = self.counter.compare_exchange_weak(
+                cur,
+                cur.saturating_sub(self.tracked),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                cur = next;
+            }
+        }
+    }
+}
+
+struct StagedBlob {
+    job_id: String,
+    key: String,
+    blob_path: PathBuf,
+    size_bytes: u64,
+    sha256: String,
+    ttl_secs: Option<u64>,
+    content_type: String,
 }
 
 impl DaemonState {
@@ -131,6 +184,7 @@ impl DaemonState {
             http,
             jobs: Arc::new(RwLock::new(HashMap::new())),
             sem,
+            in_flight_bytes: Arc::new(AtomicU64::new(0)),
         };
         state.recover_persisted_jobs().await?;
         Ok(state)
@@ -193,10 +247,75 @@ impl DaemonState {
 
     async fn current_spool_bytes(&self) -> u64 {
         let map = self.jobs.read().await;
-        map.values()
+        let queued: u64 = map
+            .values()
             .filter(|j| matches!(j.status, JobStatus::Queued | JobStatus::Uploading))
             .map(|j| j.size_bytes)
-            .sum()
+            .sum();
+        queued.saturating_add(self.in_flight_bytes.load(Ordering::Relaxed))
+    }
+
+    async fn enqueue_staged_blob(
+        &self,
+        staged: StagedBlob,
+    ) -> Result<HandoffResponse, (StatusCode, String)> {
+        let StagedBlob {
+            job_id,
+            key,
+            blob_path,
+            size_bytes,
+            sha256,
+            ttl_secs,
+            content_type,
+        } = staged;
+        // Immediately register with `artifacts.forge-ci.com` so downstream runners can connect
+        // and stall on the stream the instant the build job exits!
+        let reg_res = self
+            .try_register(&key, size_bytes, &sha256, ttl_secs, &content_type)
+            .await;
+        let (registered, upload_id) = match reg_res {
+            Ok(resp) => (true, Some(resp.upload_id)),
+            Err(err) => {
+                warn!(key = %key, error = %err, "initial register failed; will retry in background");
+                (false, None)
+            }
+        };
+
+        let now = Utc::now();
+        let rec = JobRecord {
+            job_id: job_id.clone(),
+            key: key.clone(),
+            blob_path: blob_path.clone(),
+            size_bytes,
+            sha256: sha256.clone(),
+            content_type,
+            ttl_secs,
+            upload_id: upload_id.clone(),
+            status: JobStatus::Queued,
+            attempts: 0,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        };
+        if let Err(e) = self.persist_job(&rec).await {
+            let _ = tokio::fs::remove_file(&blob_path).await;
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("persist failed: {e}"),
+            ));
+        }
+        self.jobs.write().await.insert(job_id.clone(), rec);
+        self.spawn_worker(job_id.clone());
+
+        Ok(HandoffResponse {
+            job_id,
+            key,
+            size_bytes,
+            sha256,
+            registered,
+            upload_id,
+            status: JobStatus::Queued,
+        })
     }
 
     /// Stage `src_path` into local spool, register with upstream immediately, persist job, and spawn background worker.
@@ -204,6 +323,13 @@ impl DaemonState {
         &self,
         req: HandoffRequest,
     ) -> Result<HandoffResponse, (StatusCode, String)> {
+        if !self.config.allow_path_handoff {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "path-based POST /handoff is disabled on this daemon; stream via PUT /v1/handoff/{key}"
+                    .to_string(),
+            ));
+        }
         let key = validate_artifact_key(&req.key)
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
         let meta = tokio::fs::metadata(&req.src_path).await.map_err(|e| {
@@ -236,6 +362,7 @@ impl DaemonState {
         let (size_bytes, sha256) = stage_and_hash(&req.src_path, &blob_path, req.move_source)
             .await
             .map_err(|e| {
+                let _ = std::fs::remove_file(&blob_path);
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("stage failed: {e}"),
@@ -246,53 +373,125 @@ impl DaemonState {
             .content_type
             .unwrap_or_else(|| "application/octet-stream".to_string());
 
-        // Immediately register with `artifacts.forge-ci.com` so downstream runners can connect
-        // and stall on the stream the instant the build job exits!
-        let reg_res = self
-            .try_register(&key, size_bytes, &sha256, req.ttl_secs, &content_type)
-            .await;
-        let (registered, upload_id) = match reg_res {
-            Ok(resp) => (true, Some(resp.upload_id)),
-            Err(err) => {
-                warn!(key = %key, error = %err, "initial register failed; will retry in background");
-                (false, None)
-            }
-        };
-
-        let now = Utc::now();
-        let rec = JobRecord {
-            job_id: job_id.clone(),
-            key: key.clone(),
-            blob_path,
-            size_bytes,
-            sha256: sha256.clone(),
-            content_type,
-            ttl_secs: req.ttl_secs,
-            upload_id: upload_id.clone(),
-            status: JobStatus::Queued,
-            attempts: 0,
-            last_error: None,
-            created_at: now,
-            updated_at: now,
-        };
-        self.persist_job(&rec).await.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("persist failed: {e}"),
-            )
-        })?;
-        self.jobs.write().await.insert(job_id.clone(), rec);
-        self.spawn_worker(job_id.clone());
-
-        Ok(HandoffResponse {
+        self.enqueue_staged_blob(StagedBlob {
             job_id,
             key,
+            blob_path,
             size_bytes,
             sha256,
-            registered,
-            upload_id,
-            status: JobStatus::Queued,
+            ttl_secs: req.ttl_secs,
+            content_type,
         })
+        .await
+    }
+
+    /// Stream an HTTP request body directly into `spool_dir/{job_id}.blob` while hashing SHA-256
+    /// on the fly, enforcing `max_local_spool_bytes`, registering upstream, and enqueuing upload.
+    pub async fn accept_stream_handoff(
+        &self,
+        raw_key: &str,
+        declared_size: Option<u64>,
+        ttl_secs: Option<u64>,
+        content_type: Option<String>,
+        mut body: Body,
+    ) -> Result<HandoffResponse, (StatusCode, String)> {
+        let key =
+            validate_artifact_key(raw_key).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+
+        if let Some(sz) = declared_size {
+            let current_bytes = self.current_spool_bytes().await;
+            if current_bytes.saturating_add(sz) > self.config.max_local_spool_bytes {
+                return Err((
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    format!(
+                        "local spool budget exceeded ({current_bytes} + {sz} > {})",
+                        self.config.max_local_spool_bytes
+                    ),
+                ));
+            }
+        }
+
+        let job_id = Uuid::new_v4().to_string();
+        let blob_path = self.config.spool_dir.join(format!("{job_id}.blob"));
+        let mut file = File::create(&blob_path).await.map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to create spool blob: {e}"),
+            )
+        })?;
+
+        let mut hasher = Sha256::new();
+        let mut size_bytes = 0u64;
+        let mut in_flight = InFlightBytesGuard::new(self.in_flight_bytes.clone());
+
+        while let Some(frame_res) = body.frame().await {
+            let frame = match frame_res {
+                Ok(f) => f,
+                Err(e) => {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&blob_path).await;
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!("streaming handoff interrupted: {e}"),
+                    ));
+                }
+            };
+            if let Some(chunk) = frame.data_ref() {
+                let chunk_len = chunk.len() as u64;
+                let current_bytes = self.current_spool_bytes().await;
+                if current_bytes.saturating_add(chunk_len) > self.config.max_local_spool_bytes {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&blob_path).await;
+                    return Err((
+                        StatusCode::INSUFFICIENT_STORAGE,
+                        format!(
+                            "local spool budget exceeded ({current_bytes} + {chunk_len} > {})",
+                            self.config.max_local_spool_bytes
+                        ),
+                    ));
+                }
+                if let Err(e) = file.write_all(chunk).await {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&blob_path).await;
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("failed to write spool blob: {e}"),
+                    ));
+                }
+                hasher.update(chunk);
+                size_bytes = size_bytes.saturating_add(chunk_len);
+                in_flight.add(chunk_len);
+            }
+        }
+
+        if let Err(e) = file.flush().await {
+            drop(file);
+            let _ = tokio::fs::remove_file(&blob_path).await;
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to flush spool blob: {e}"),
+            ));
+        }
+        drop(file);
+
+        let sha256 = hex::encode(hasher.finalize());
+        let content_type = content_type
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "application/octet-stream".to_string());
+
+        let resp = self
+            .enqueue_staged_blob(StagedBlob {
+                job_id,
+                key,
+                blob_path,
+                size_bytes,
+                sha256,
+                ttl_secs,
+                content_type,
+            })
+            .await?;
+        drop(in_flight);
+        Ok(resp)
     }
 
     async fn try_register(
@@ -543,6 +742,7 @@ pub fn build_daemon_router(state: DaemonState) -> Router {
     Router::new()
         .route("/healthz", get(handle_daemon_healthz))
         .route("/handoff", post(handle_daemon_handoff))
+        .route("/v1/handoff/{*key}", put(handle_daemon_stream_handoff))
         .route("/status/{job_id}", get(handle_daemon_status))
         .with_state(state)
 }
@@ -585,6 +785,40 @@ async fn handle_daemon_handoff(
     Json(req): Json<HandoffRequest>,
 ) -> Response {
     match state.accept_handoff(req).await {
+        Ok(resp) => (StatusCode::ACCEPTED, Json(resp)).into_response(),
+        Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
+    }
+}
+
+async fn handle_daemon_stream_handoff(
+    State(state): State<DaemonState>,
+    AxumPath(raw_key): AxumPath<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let declared_size = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| {
+            headers
+                .get("x-artifact-size")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+        });
+    let ttl_secs = headers
+        .get("x-artifact-ttl-secs")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
+    match state
+        .accept_stream_handoff(&raw_key, declared_size, ttl_secs, content_type, body)
+        .await
+    {
         Ok(resp) => (StatusCode::ACCEPTED, Json(resp)).into_response(),
         Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
     }

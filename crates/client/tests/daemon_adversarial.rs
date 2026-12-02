@@ -341,3 +341,206 @@ async fn daemon_03_local_spool_cap_rejects_overflow() {
         .unwrap_err();
     assert_eq!(err.0, StatusCode::INSUFFICIENT_STORAGE);
 }
+
+/// 4. Streaming HTTP handoff (`PUT /v1/handoff/{*key}`) works across container mount boundaries
+///    with `allow_path_handoff = false` and overlaps seamlessly with live cut-through stream fetch.
+#[tokio::test]
+async fn daemon_04_streaming_http_handoff_to_live_fetch() {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(InMemoryObjectStore::default());
+    let r2_base = start_mock_r2_http(store.clone()).await;
+    let store = Arc::new(InMemoryObjectStore::new(r2_base));
+
+    let registry = Arc::new(
+        ArtifactRegistry::new(
+            RegistryConfig {
+                spool_dir: tmp.path().join("server-spool"),
+                ..Default::default()
+            },
+            store.clone(),
+        )
+        .await
+        .unwrap(),
+    );
+    let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = srv_listener.local_addr().unwrap();
+    let srv_url = format!("http://{srv_addr}");
+    tokio::spawn(async move {
+        let _ = serve_on_listener(
+            srv_listener,
+            AppState {
+                registry,
+                auth: Arc::new(AuthConfig::from_raw_tokens(
+                    vec!["up-secret".into()],
+                    vec!["dl-secret".into()],
+                    vec![],
+                )),
+                janitor: JanitorConfig::default(),
+            },
+        )
+        .await;
+    });
+
+    // Daemon with `allow_path_handoff = false` (matches non-loopback `docker0` bind!).
+    let mut dcfg = DaemonConfig::new(&srv_url, "up-secret", tmp.path().join("daemon-spool"));
+    dcfg.allow_path_handoff = false;
+    dcfg.test_chunk_delay = Some(Duration::from_millis(20));
+    let dstate = DaemonState::new(dcfg).await.unwrap();
+    let d_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let d_addr = d_listener.local_addr().unwrap();
+    let daemon_url = format!("http://{d_addr}");
+    let dstate_check = dstate.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(d_listener, build_daemon_router(dstate)).await;
+    });
+
+    let key = "soldr/4004/1/streamed-handoff.tar";
+    let payload = vec![0x5Au8; 256 * 1024];
+    let expected_sha = hex::encode(Sha256::digest(&payload));
+
+    let http = reqwest::Client::new();
+    let put_resp = http
+        .put(format!("{daemon_url}/v1/handoff/{key}"))
+        .header("content-type", "application/x-tar")
+        .header("x-artifact-ttl-secs", "1800")
+        .body(payload.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), StatusCode::ACCEPTED);
+    let handoff: forge_artifact::HandoffResponse = put_resp.json().await.unwrap();
+    assert_eq!(handoff.key, key);
+    assert_eq!(handoff.size_bytes, payload.len() as u64);
+    assert_eq!(handoff.sha256, expected_sha);
+    assert_eq!(handoff.status, JobStatus::Queued);
+    assert!(handoff.registered);
+
+    // Downstream runner joins live cut-through stream and gets exact bytes!
+    let dl_client = ArtifactClient::new(&srv_url, Some("dl-secret".into())).unwrap();
+    let out_path = tmp.path().join("fetched.tar");
+    let fetched = dl_client
+        .fetch(
+            key,
+            &out_path,
+            FetchOptions {
+                expected_sha256: Some(expected_sha.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(fetched.mode, "stream_lease");
+    assert_eq!(fetched.sha256, expected_sha);
+    assert_eq!(std::fs::read(&out_path).unwrap(), payload);
+
+    for _ in 0..40 {
+        if dstate_check
+            .jobs
+            .read()
+            .await
+            .get(&handoff.job_id)
+            .map(|j| j.status)
+            == Some(JobStatus::Completed)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        dstate_check
+            .jobs
+            .read()
+            .await
+            .get(&handoff.job_id)
+            .unwrap()
+            .status,
+        JobStatus::Completed
+    );
+    assert_eq!(
+        std::fs::read_dir(tmp.path().join("daemon-spool"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+/// 5. Streaming handoff exceeding `max_local_spool_bytes` returns 507 and unlinks partial blob.
+#[tokio::test]
+async fn daemon_05_streaming_handoff_507_overflow_unlinks_partial_blob() {
+    let tmp = TempDir::new().unwrap();
+    let spool_dir = tmp.path().join("daemon-spool");
+    let mut dcfg = DaemonConfig::new("http://127.0.0.1:1", "tok", spool_dir.clone());
+    dcfg.max_local_spool_bytes = 4096;
+    dcfg.allow_path_handoff = false;
+    let dstate = DaemonState::new(dcfg).await.unwrap();
+
+    let d_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let d_addr = d_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(d_listener, build_daemon_router(dstate)).await;
+    });
+
+    // Stream chunked body (unknown Content-Length) that exceeds 4096 bytes mid-stream.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(4);
+    tx.send(Ok(bytes::Bytes::from(vec![0x11u8; 2048])))
+        .await
+        .unwrap();
+    tx.send(Ok(bytes::Bytes::from(vec![0x22u8; 4096])))
+        .await
+        .unwrap();
+    drop(tx);
+    let stream = futures::stream::poll_fn(move |cx| rx.poll_recv(cx));
+
+    let resp = reqwest::Client::new()
+        .put(format!(
+            "http://{d_addr}/v1/handoff/soldr/5005/1/overflow.bin"
+        ))
+        .body(reqwest::Body::wrap_stream(stream))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INSUFFICIENT_STORAGE);
+
+    // Partial spool blob MUST be unlinked immediately (zero leftover files!).
+    let leftover = std::fs::read_dir(&spool_dir).unwrap().count();
+    assert_eq!(
+        leftover, 0,
+        "overflow streaming handoff leaked partial spool blob"
+    );
+}
+
+/// 6. Legacy `POST /handoff` (`src_path`) is rejected with 403 when `allow_path_handoff = false`.
+#[tokio::test]
+async fn daemon_06_path_handoff_rejected_when_disabled() {
+    let tmp = TempDir::new().unwrap();
+    let spool_dir = tmp.path().join("daemon-spool");
+    let mut dcfg = DaemonConfig::new("http://127.0.0.1:1", "tok", spool_dir.clone());
+    dcfg.allow_path_handoff = false;
+    let dstate = DaemonState::new(dcfg).await.unwrap();
+    let dstate_check = dstate.clone();
+
+    let d_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let d_addr = d_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(d_listener, build_daemon_router(dstate)).await;
+    });
+
+    let secret_file = tmp.path().join("host-token");
+    std::fs::write(&secret_file, "super-secret-host-token").unwrap();
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{d_addr}/handoff"))
+        .json(&forge_artifact::HandoffRequest {
+            key: "soldr/6006/1/exfil.txt".into(),
+            src_path: secret_file,
+            ttl_secs: None,
+            content_type: None,
+            move_source: false,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(dstate_check.jobs.read().await.is_empty());
+    assert_eq!(std::fs::read_dir(&spool_dir).unwrap().count(), 0);
+}

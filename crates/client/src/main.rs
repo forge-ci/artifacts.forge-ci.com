@@ -50,6 +50,9 @@ enum Command {
         max_concurrent_uploads: usize,
         #[arg(long, env = "FORGE_ARTIFACT_MAX_SPOOL_BYTES", default_value_t = 20 * 1024 * 1024 * 1024)]
         max_local_spool_bytes: u64,
+        /// Allow legacy filesystem-path POST /handoff (defaults to true only on loopback binds).
+        #[arg(long, env = "FORGE_ARTIFACT_ALLOW_PATH_HANDOFF")]
+        allow_path_handoff: Option<bool>,
     },
     /// Hand off a file or directory bundle to the runner's async uploader daemon (instant return).
     Handoff {
@@ -135,6 +138,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             spool_dir,
             max_concurrent_uploads,
             max_local_spool_bytes,
+            allow_path_handoff,
         } => {
             let token = if let Some(path) = upload_token_file {
                 std::fs::read_to_string(path)?.trim().to_string()
@@ -144,9 +148,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut cfg = DaemonConfig::new(upstream_url, token, spool_dir);
             cfg.max_concurrent_uploads = max_concurrent_uploads;
             cfg.max_local_spool_bytes = max_local_spool_bytes;
+            cfg.allow_path_handoff = allow_path_handoff.unwrap_or_else(|| bind.ip().is_loopback());
             let state = DaemonState::new(cfg).await?;
             let listener = tokio::net::TcpListener::bind(bind).await?;
-            info!(%bind, "forge-artifact daemon listening");
+            info!(
+                %bind,
+                allow_path_handoff = state.config.allow_path_handoff,
+                "forge-artifact daemon listening"
+            );
             axum::serve(listener, build_daemon_router(state)).await?;
         }
         Command::Handoff {
@@ -160,6 +169,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ttl_secs,
             fallback_direct,
         } => {
+            let effective_daemon_url = daemon_url.filter(|s| !s.trim().is_empty()).or_else(|| {
+                std::env::var("FORGE_ARTIFACT_DAEMON_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
             let client = ArtifactClient::new(cache_url, token)?;
             let (src_file, move_source, _tmp_guard) = if raw_file && paths.len() == 1 {
                 (paths[0].clone(), false, None)
@@ -172,7 +186,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let outcome = client
                 .handoff(
-                    daemon_url.as_deref(),
+                    effective_daemon_url.as_deref(),
                     &key,
                     &src_file,
                     ttl_secs,

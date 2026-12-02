@@ -9,7 +9,7 @@ WORKDIR /src
 # Install rustfmt & clippy for the in-build gate.
 RUN rustup component add rustfmt clippy
 
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY crates crates
 
 # Run full quality & adversarial test gates before producing the release binary.

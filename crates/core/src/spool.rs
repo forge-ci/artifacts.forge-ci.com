@@ -299,11 +299,15 @@ impl ArtifactMetrics {
     }
 
     pub fn sub_spool_bytes(&self, n: u64) {
-        let _ = self
-            .spool_bytes_live
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                Some(cur.saturating_sub(n))
-            });
+        let mut cur = self.spool_bytes_live.load(Ordering::Relaxed);
+        while let Err(next) = self.spool_bytes_live.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(n),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            cur = next;
+        }
     }
 
     pub fn snapshot(&self) -> ArtifactMetricsSnapshot {

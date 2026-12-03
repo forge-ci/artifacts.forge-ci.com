@@ -3882,6 +3882,80 @@ async fn daemon_20_purge_prefix_client_and_cli_subcommand() {
         seen,
         vec!["soldr/2000/".to_string(), "soldr/2026/run-99/".to_string()]
     );
+
+    // 3. End-to-end against the REAL `forge_artifacts_server` (`DELETE /v1/artifacts/prefix/{*prefix}`)!
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(InMemoryObjectStore::default());
+    let registry = Arc::new(
+        ArtifactRegistry::new(
+            RegistryConfig {
+                spool_dir: tmp.path().join("server-spool"),
+                ..Default::default()
+            },
+            store.clone(),
+        )
+        .await
+        .unwrap(),
+    );
+    let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = srv_listener.local_addr().unwrap();
+    let srv_url = format!("http://{srv_addr}");
+    tokio::spawn(async move {
+        let _ = serve_on_listener(
+            srv_listener,
+            AppState {
+                registry,
+                auth: Arc::new(AuthConfig::from_raw_tokens(
+                    vec!["up-secret".into()],
+                    vec!["dl-secret".into()],
+                    vec![],
+                )),
+                janitor: JanitorConfig::default(),
+            },
+        )
+        .await;
+    });
+
+    let up_client = ArtifactClient::new(&srv_url, Some("up-secret".into())).unwrap();
+    let sample = tmp.path().join("sample.bin");
+    std::fs::write(&sample, vec![0x77u8; 4096]).unwrap();
+    for k in [
+        "soldr/run-99/1/a.bin",
+        "soldr/run-99/1/b.bin",
+        "soldr/other-run/1/keep.bin",
+    ] {
+        up_client
+            .upload_file_direct(k, &sample, Some(600))
+            .await
+            .unwrap();
+    }
+
+    let real_out = tokio::process::Command::new(bin)
+        .args([
+            "purge-prefix",
+            "--cache-url",
+            &srv_url,
+            "--token",
+            "up-secret",
+            "--prefix",
+            "soldr/run-99",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        real_out.status.success(),
+        "real server purge-prefix failed: stderr={}",
+        String::from_utf8_lossy(&real_out.stderr)
+    );
+    let real_json: serde_json::Value = serde_json::from_slice(&real_out.stdout).unwrap();
+    assert_eq!(real_json["prefix"], "soldr/run-99/");
+    assert_eq!(real_json["deleted_r2_objects"], 2);
+    assert_eq!(real_json["deleted_entries"], 2);
+    assert_eq!(real_json["bytes_reclaimed"], 8192);
+    assert!(store.get_bytes("soldr/run-99/1/a.bin").is_none());
+    assert!(store.get_bytes("soldr/run-99/1/b.bin").is_none());
+    assert!(store.get_bytes("soldr/other-run/1/keep.bin").is_some());
 }
 
 /// 21. Issue #13: Lock-free `active_spool_bytes` atomic tracking, bounded terminal `JobRecord`

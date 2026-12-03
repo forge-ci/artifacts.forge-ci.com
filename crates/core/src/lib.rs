@@ -15,10 +15,10 @@ pub use oidc::{
     DEFAULT_OIDC_AUDIENCE, DEFAULT_OIDC_TOKEN_TTL_SECS,
 };
 pub use protocol::{
-    validate_artifact_key, validate_sha256_hex, ArtifactPhase, ByteRange, DirectR2CompleteRequest,
-    DirectR2CompletedPart, DirectR2InitRequest, DirectR2InitResponse, DirectR2PartUrl,
-    LeaseResponse, RegisterRequest, RegisterResponse, SweepRequest, UploadChunkResponse,
-    UploadCompleteResponse,
+    validate_artifact_key, validate_artifact_prefix, validate_sha256_hex, ArtifactPhase, ByteRange,
+    DeletePrefixResponse, DirectR2CompleteRequest, DirectR2CompletedPart, DirectR2InitRequest,
+    DirectR2InitResponse, DirectR2PartUrl, LeaseResponse, RegisterRequest, RegisterResponse,
+    SweepRequest, UploadChunkResponse, UploadCompleteResponse, UploadInitRequest,
 };
 pub use r2::{
     MultipartUploadInfo, ObjectHead, ObjectListItem, ObjectStore, R2Config, R2ObjectStore,
@@ -27,10 +27,11 @@ pub use r2::{
 pub use spool::{
     ArtifactEntry, ArtifactMetricsSnapshot, ArtifactRegistry, ChunkUploadParams, ChunkedWriter,
     RegistryConfig, ResolveOutcome, SpoolByteStream, SpoolError, SpoolLeaseGuard, UploadProgress,
-    UploadSessionGuard,
+    UploadSessionGuard, DEFAULT_MAX_GLOBAL_R2_PARTS, DEFAULT_MAX_TERMINAL_ENTRIES,
+    DEFAULT_TERMINAL_METADATA_RETENTION_SECS,
 };
 pub use telemetry::{
-    compute_service_alerts, statvfs_disk_usage, AdminSummaryResponse, CountersSnapshot, DiskUsage,
-    JanitorSnapshot, ServiceAlert, ServiceStats, SPOOL_DISK_CRITICAL_THRESHOLD_PCT,
-    SPOOL_DISK_HIGH_THRESHOLD_PCT,
+    compute_service_alerts, evaluate_alerts, read_process_rss_bytes, statvfs_disk_usage,
+    AdminSummaryResponse, CountersSnapshot, DiskUsage, JanitorSnapshot, ServiceAlert, ServiceStats,
+    DEFAULT_RSS_WARN_BYTES, SPOOL_DISK_CRITICAL_THRESHOLD_PCT, SPOOL_DISK_HIGH_THRESHOLD_PCT,
 };

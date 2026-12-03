@@ -18,11 +18,11 @@ use tower_http::trace::TraceLayer;
 use tracing::{error, info, warn};
 
 use forge_artifacts_core::{
-    compute_service_alerts, run_janitor_sweep, validate_artifact_key, AdminSummaryResponse,
-    ArtifactPhase, ArtifactRegistry, AuthConfig, AuthPrincipal, ByteRange, ChunkUploadParams,
-    DirectR2CompleteRequest, DirectR2InitRequest, JanitorConfig, OidcError, RegisterRequest,
-    RegisterResponse, ResolveOutcome, Role, SpoolByteStream, SpoolError, SweepRequest,
-    UploadCompleteResponse,
+    evaluate_alerts, run_janitor_sweep, validate_artifact_key, validate_artifact_prefix,
+    AdminSummaryResponse, ArtifactPhase, ArtifactRegistry, AuthConfig, AuthPrincipal, ByteRange,
+    ChunkUploadParams, DirectR2CompleteRequest, DirectR2InitRequest, JanitorConfig, OidcError,
+    RegisterRequest, RegisterResponse, ResolveOutcome, Role, SpoolByteStream, SpoolError,
+    SweepRequest, UploadCompleteResponse, UploadInitRequest,
 };
 
 #[derive(Clone)]
@@ -174,13 +174,41 @@ fn require_key_access(
     Ok(principal)
 }
 
+fn require_prefix_access(
+    auth: &AuthConfig,
+    headers: &HeaderMap,
+    role: Role,
+    raw_prefix: &str,
+) -> Result<(AuthPrincipal, String), Response> {
+    let principal = require_role(auth, headers, role)?;
+    let normalized = validate_artifact_prefix(raw_prefix)
+        .map_err(|e| spool_err_to_response(SpoolError::BadRequest(e.to_string())))?;
+    if !principal.allows_prefix(&normalized) {
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "key_prefix_forbidden",
+            format!(
+                "token subject '{}' is not permitted to access prefix '{normalized}'",
+                principal.subject
+            ),
+        ));
+    }
+    Ok((principal, normalized))
+}
+
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(handle_healthz))
         .route("/metrics", get(handle_metrics))
         .route("/v1/auth/oidc", post(handle_oidc_exchange))
         .route("/v1/artifacts/register", post(handle_register))
+        .route("/v1/artifacts/prefix", delete(handle_delete_prefix_empty))
+        .route(
+            "/v1/artifacts/prefix/{*prefix}",
+            delete(handle_delete_prefix),
+        )
         .route("/v1/upload/{*key}", put(handle_upload))
+        .route("/v1/upload-init/{*key}", post(handle_upload_init))
         .route("/v1/upload-chunk/{*key}", post(handle_upload_chunk))
         .route("/v1/upload-complete/{*key}", post(handle_upload_complete))
         .route("/v1/direct-r2/init/{*key}", post(handle_direct_r2_init))
@@ -229,10 +257,13 @@ async fn build_admin_summary(state: &AppState) -> AdminSummaryResponse {
         .disk_usage(&state.registry.config.spool_dir);
     let counters = state.registry.stats.counters_snapshot();
     let last_janitor_sweep = state.registry.stats.last_janitor_snapshot();
-    let alerts = compute_service_alerts(
+    let process_rss_bytes = state.registry.stats.process_rss_bytes();
+    let alerts = evaluate_alerts(
         disk.utilization_pct,
         state.janitor.max_r2_bytes,
         last_janitor_sweep.as_ref(),
+        process_rss_bytes,
+        state.registry.config.rss_warn_bytes,
     );
     let status = if alerts.is_empty() { "ok" } else { "degraded" };
 
@@ -247,6 +278,7 @@ async fn build_admin_summary(state: &AppState) -> AdminSummaryResponse {
         spool_disk_used_bytes: disk.used_bytes,
         spool_disk_free_bytes: disk.free_bytes,
         spool_utilization_pct: disk.utilization_pct,
+        process_rss_bytes,
         max_r2_bytes: state.janitor.max_r2_bytes,
         r2_ttl_secs: state.janitor.fallback_r2_ttl.as_secs(),
         counters,
@@ -364,6 +396,15 @@ async fn handle_metrics(State(state): State<AppState>, headers: HeaderMap) -> Re
         "forge_artifacts_spool_utilization_pct {:.2}",
         summary.spool_utilization_pct
     );
+
+    if let Some(rss_bytes) = summary.process_rss_bytes {
+        let _ = writeln!(
+            out,
+            "# HELP forge_artifacts_process_rss_bytes Resident set size of the server process in bytes."
+        );
+        let _ = writeln!(out, "# TYPE forge_artifacts_process_rss_bytes gauge");
+        let _ = writeln!(out, "forge_artifacts_process_rss_bytes {rss_bytes}");
+    }
 
     let _ = writeln!(
         out,
@@ -490,6 +531,48 @@ async fn handle_metrics(State(state): State<AppState>, headers: HeaderMap) -> Re
 
     let _ = writeln!(
         out,
+        "# HELP forge_artifacts_direct_r2_uploads_completed_total Total uploads completed directly to R2 bypassing the relay."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE forge_artifacts_direct_r2_uploads_completed_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "forge_artifacts_direct_r2_uploads_completed_total {}",
+        summary.counters.direct_r2_uploads_completed
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP forge_artifacts_direct_r2_bytes_uploaded_total Total bytes uploaded directly to R2 bypassing the relay."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE forge_artifacts_direct_r2_bytes_uploaded_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "forge_artifacts_direct_r2_bytes_uploaded_total {}",
+        summary.counters.direct_r2_bytes_uploaded
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP forge_artifacts_direct_r2_fallbacks_to_relay_total Total direct-to-R2 init requests that fell back to chunked relay."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE forge_artifacts_direct_r2_fallbacks_to_relay_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "forge_artifacts_direct_r2_fallbacks_to_relay_total {}",
+        summary.counters.direct_r2_fallbacks_to_relay
+    );
+
+    let _ = writeln!(
+        out,
         "# HELP forge_artifacts_spools_unlinked_total Total local spool files unlinked."
     );
     let _ = writeln!(out, "# TYPE forge_artifacts_spools_unlinked_total counter");
@@ -612,14 +695,97 @@ async fn handle_register(
     if let Err(resp) = require_key_access(&state.auth, &headers, Role::Upload, &req.key) {
         return resp;
     }
+    let ttl_hdr = match parse_optional_u64_header(&headers, "x-artifact-ttl-secs") {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let ttl_secs = req.ttl_secs.or(ttl_hdr);
     match state
         .registry
         .register(
             &req.key,
             req.expected_size,
             req.expected_sha256.as_deref(),
-            req.ttl_secs,
+            ttl_secs,
             req.content_type,
+        )
+        .await
+    {
+        Ok(entry) => {
+            let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            let resp = RegisterResponse {
+                key: entry.key.clone(),
+                upload_id: st.upload_id.clone(),
+                state: st.phase,
+                upload_url: format!("/v1/upload/{}", entry.key),
+                download_url: format!("/v1/artifacts/{}", entry.key),
+                lease_url: format!("/v1/lease/{}", entry.key),
+                expires_at: st.expires_at.to_rfc3339(),
+            };
+            (StatusCode::CREATED, Json(resp)).into_response()
+        }
+        Err(e) => spool_err_to_response(e),
+    }
+}
+
+async fn handle_upload_init(
+    State(state): State<AppState>,
+    Path(raw_key): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = require_key_access(&state.auth, &headers, Role::Upload, &raw_key) {
+        return resp;
+    }
+    let req: UploadInitRequest = if body.is_empty() {
+        UploadInitRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_json",
+                    format!("invalid upload-init request JSON: {e}"),
+                );
+            }
+        }
+    };
+
+    let ttl_hdr = match parse_optional_u64_header(&headers, "x-artifact-ttl-secs") {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let size_hdr = match parse_optional_u64_header(&headers, "x-artifact-size") {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let sha_hdr = headers
+        .get("x-artifact-sha256")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let ct_hdr = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.to_ascii_lowercase().starts_with("application/json"))
+        .map(|s| s.to_string());
+
+    let expected_size = req.expected_size.or(size_hdr);
+    let expected_sha256 = req.expected_sha256.or(sha_hdr);
+    let ttl_secs = req.ttl_secs.or(ttl_hdr);
+    let content_type = req.content_type.or(ct_hdr);
+
+    match state
+        .registry
+        .register(
+            &raw_key,
+            expected_size,
+            expected_sha256.as_deref(),
+            ttl_secs,
+            content_type,
         )
         .await
     {
@@ -940,10 +1106,17 @@ async fn handle_direct_r2_init(
     State(state): State<AppState>,
     Path(raw_key): Path<String>,
     headers: HeaderMap,
-    Json(req): Json<DirectR2InitRequest>,
+    Json(mut req): Json<DirectR2InitRequest>,
 ) -> Response {
     if let Err(resp) = require_key_access(&state.auth, &headers, Role::Upload, &raw_key) {
         return resp;
+    }
+    let ttl_hdr = match parse_optional_u64_header(&headers, "x-artifact-ttl-secs") {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if req.ttl_secs.is_none() {
+        req.ttl_secs = ttl_hdr;
     }
     match state.registry.init_direct_r2_upload(&raw_key, req).await {
         Ok(resp) => Json(resp).into_response(),
@@ -1172,6 +1345,33 @@ async fn handle_delete(
             map.insert("deleted", existed);
             Json(map).into_response()
         }
+        Err(e) => spool_err_to_response(e),
+    }
+}
+
+async fn handle_delete_prefix_empty(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_role(&state.auth, &headers, Role::Upload) {
+        return resp;
+    }
+    error_response(
+        StatusCode::BAD_REQUEST,
+        "bad_request",
+        "prefix must contain at least 2 path segments (e.g. <repo>/<run_id>)",
+    )
+}
+
+async fn handle_delete_prefix(
+    State(state): State<AppState>,
+    Path(raw_prefix): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let (_principal, normalized) =
+        match require_prefix_access(&state.auth, &headers, Role::Upload, &raw_prefix) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+    match state.registry.delete_prefix(&normalized).await {
+        Ok(resp) => Json(resp).into_response(),
         Err(e) => spool_err_to_response(e),
     }
 }

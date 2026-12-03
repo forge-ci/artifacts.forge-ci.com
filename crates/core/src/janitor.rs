@@ -1,8 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
@@ -138,7 +138,7 @@ pub async fn run_janitor_sweep(
         }
     }
 
-    if !dry_run && !keys_to_prune_meta.is_empty() {
+    if !dry_run {
         let mut map = registry.entries.write().await;
         for k in keys_to_prune_meta {
             if let Some(ent) = map.get(&k) {
@@ -148,6 +148,7 @@ pub async fn run_janitor_sweep(
                 }
             }
         }
+        report.metadata_entries_pruned += registry.prune_terminal_entries_locked(&mut map, false);
     }
 
     if !include_r2 {
@@ -163,23 +164,24 @@ pub async fn run_janitor_sweep(
     // Sort oldest-first so both TTL checks and budget eviction drop oldest artifacts first.
     objects.sort_by_key(|o| o.last_modified);
 
-    // Gather keys currently pinned in memory (e.g. still active) so we never delete an active commit.
-    let active_keys: HashSet<String> = {
+    // Gather keys currently pinned in memory (e.g. still active) and cached expiry timestamps
+    // in a single read-lock pass so we never delete an active commit or re-lock per R2 object.
+    let (active_keys, mem_exp_map): (HashSet<String>, HashMap<String, DateTime<Utc>>) = {
         let map = registry.entries.read().await;
-        map.iter()
-            .filter_map(|(k, ent)| {
-                let st = ent.state.lock().unwrap_or_else(|e| e.into_inner());
-                let pinned = matches!(
-                    st.phase,
-                    ArtifactPhase::Pending | ArtifactPhase::Uploading | ArtifactPhase::Committing
-                ) || ent.active_stream_leases.load(Ordering::Acquire) > 0;
-                if pinned {
-                    Some(k.clone())
-                } else {
-                    None
-                }
-            })
-            .collect()
+        let mut active = HashSet::new();
+        let mut exps = HashMap::with_capacity(map.len());
+        for (k, ent) in map.iter() {
+            let st = ent.state.lock().unwrap_or_else(|e| e.into_inner());
+            let pinned = matches!(
+                st.phase,
+                ArtifactPhase::Pending | ArtifactPhase::Uploading | ArtifactPhase::Committing
+            ) || ent.active_stream_leases.load(Ordering::Acquire) > 0;
+            if pinned {
+                active.insert(k.clone());
+            }
+            exps.insert(k.clone(), st.expires_at);
+        }
+        (active, exps)
     };
 
     let mut remaining = Vec::with_capacity(objects.len());
@@ -194,12 +196,7 @@ pub async fn run_janitor_sweep(
 
         // Determine expiry: prefer in-memory metadata, then HEAD `x-amz-meta-expires-at`, else fallback TTL.
         let mut expired = obj.last_modified <= fallback_cutoff;
-        let mem_exp = {
-            let map = registry.entries.read().await;
-            map.get(&obj.key)
-                .map(|e| e.state.lock().unwrap_or_else(|x| x.into_inner()).expires_at)
-        };
-        if let Some(exp) = mem_exp {
+        if let Some(&exp) = mem_exp_map.get(&obj.key) {
             expired = exp <= now_utc;
         } else if !expired {
             // Check object metadata if last_modified is recent (it may have a shorter per-artifact TTL).

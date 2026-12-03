@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::oidc::{verify_scoped_token, OidcExchange};
-use crate::protocol::validate_artifact_key;
+use crate::protocol::{validate_artifact_key, validate_artifact_prefix};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,6 +48,29 @@ impl AuthPrincipal {
                     normalized.starts_with(p)
                 } else {
                     normalized == p || normalized.starts_with(&format!("{p}/"))
+                }
+            }),
+        }
+    }
+
+    /// Returns `true` iff `normalized_prefix` is a valid artifact prefix AND is equal to or
+    /// strictly nested within at least one allowed prefix (or the principal is unscoped).
+    /// Broader prefixes (e.g. `soldr/` for a token scoped to `soldr/12345/`) are strictly rejected.
+    pub fn allows_prefix(&self, normalized_prefix: &str) -> bool {
+        let Ok(req_prefix) = validate_artifact_prefix(normalized_prefix) else {
+            return false;
+        };
+        match &self.key_prefixes {
+            None => true,
+            Some(prefixes) => prefixes.iter().any(|prefix| {
+                let p = prefix.trim_start_matches('/');
+                if p.is_empty() {
+                    return false;
+                }
+                if p.ends_with('/') {
+                    req_prefix.starts_with(p)
+                } else {
+                    req_prefix.starts_with(&format!("{p}/"))
                 }
             }),
         }
@@ -358,5 +381,52 @@ mod tests {
             .authenticate(Some("adm"), Role::Admin)
             .expect("global admin");
         assert!(admin.allows_key("anything/1/a.tar"));
+    }
+
+    #[test]
+    fn allows_prefix_enforces_run_and_repo_scope_boundaries() {
+        let oidc_principal = AuthPrincipal {
+            role: Role::Upload,
+            key_prefixes: Some(vec!["soldr/12345/".into(), "forge-ci/soldr/12345/".into()]),
+            subject: "forge-ci/soldr:run/12345".into(),
+        };
+        assert!(oidc_principal.allows_prefix("soldr/12345/"));
+        assert!(oidc_principal.allows_prefix("soldr/12345"));
+        assert!(oidc_principal.allows_prefix("soldr/12345/attempt-1/"));
+        assert!(oidc_principal.allows_prefix("forge-ci/soldr/12345/"));
+        assert!(oidc_principal.allows_prefix("forge-ci/soldr/12345/sub"));
+        // Reject broader prefixes, sibling runs, other repos, and traversal.
+        assert!(!oidc_principal.allows_prefix("soldr/"));
+        assert!(!oidc_principal.allows_prefix("forge-ci/soldr/"));
+        assert!(!oidc_principal.allows_prefix("soldr/123456/"));
+        assert!(!oidc_principal.allows_prefix("soldr/12346/"));
+        assert!(!oidc_principal.allows_prefix("other/12345/"));
+        assert!(!oidc_principal.allows_prefix("soldr/12345/../12346/"));
+        assert!(!oidc_principal.allows_prefix(""));
+
+        let no_trailing = AuthPrincipal {
+            role: Role::Upload,
+            key_prefixes: Some(vec!["soldr/12345".into()]),
+            subject: "no-trailing".into(),
+        };
+        assert!(no_trailing.allows_prefix("soldr/12345/"));
+        assert!(no_trailing.allows_prefix("soldr/12345/sub/"));
+        assert!(!no_trailing.allows_prefix("soldr/123450/"));
+        assert!(!no_trailing.allows_prefix("soldr/"));
+
+        let deny_all = AuthPrincipal {
+            role: Role::Upload,
+            key_prefixes: Some(vec![]),
+            subject: "deny-all".into(),
+        };
+        assert!(!deny_all.allows_prefix("soldr/12345/"));
+
+        let unscoped = AuthPrincipal {
+            role: Role::Admin,
+            key_prefixes: None,
+            subject: "global-admin".into(),
+        };
+        assert!(unscoped.allows_prefix("soldr/12345/"));
+        assert!(!unscoped.allows_prefix("soldr/../evil/"));
     }
 }

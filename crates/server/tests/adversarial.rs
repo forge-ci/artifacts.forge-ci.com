@@ -8,11 +8,12 @@ use bytes::Bytes;
 use chrono::Utc;
 use forge_artifacts_core::memory_store::InMemoryObjectStore;
 use forge_artifacts_core::{
-    AdminSummaryResponse, ArtifactPhase, ArtifactRegistry, AuthConfig, DirectR2CompleteRequest,
-    DirectR2CompletedPart, DirectR2InitRequest, DirectR2InitResponse, DiskUsage, JanitorConfig,
-    JanitorReport, LeaseResponse, MultipartUploadInfo, OidcConfig, OidcExchange,
-    OidcExchangeResponse, RegisterRequest, RegisterResponse, RegistryConfig, Role,
-    ScopedTokenConfig, SweepRequest, UploadChunkResponse, UploadCompleteResponse,
+    mint_scoped_token, AdminSummaryResponse, ArtifactPhase, ArtifactRegistry, AuthConfig,
+    DeletePrefixResponse, DirectR2CompleteRequest, DirectR2CompletedPart, DirectR2InitRequest,
+    DirectR2InitResponse, DiskUsage, JanitorConfig, JanitorReport, LeaseResponse,
+    MultipartUploadInfo, ObjectStore, OidcConfig, OidcExchange, OidcExchangeResponse,
+    RegisterRequest, RegisterResponse, RegistryConfig, Role, ScopedTokenConfig, SweepRequest,
+    UploadChunkResponse, UploadCompleteResponse,
 };
 use forge_artifacts_server::{serve_on_listener, spawn_background_janitor, AppState};
 use futures::StreamExt;
@@ -3375,6 +3376,881 @@ async fn adv_26_hybrid_direct_r2_presigned_multipart_and_relay_fallback() {
             .count(),
         0
     );
+}
+
+/// 27. Issue #9: Global R2 `UploadPart` semaphore caps concurrent in-flight R2 parts across
+///     multiple simultaneous chunked uploads, and large frames (> 512 KiB) stream to positional
+///     `pwrite` in bounded slices with byte-exact integrity.
+#[tokio::test]
+async fn adv_27_global_r2_part_semaphore_and_bounded_chunk_streaming() {
+    let h = TestHarness::start(|rcfg, _| {
+        rcfg.r2_part_size = 64 * 1024;
+        rcfg.r2_max_concurrent_parts = 3;
+        rcfg.max_global_r2_parts = 2;
+    })
+    .await;
+    h.store.set_upload_part_delay(Duration::from_millis(40));
+
+    // Fire 4 simultaneous chunked uploads (including a >512 KiB single chunk body to exercise
+    // bounded slice streaming without allocating a giant `pending` buffer).
+    let mut tasks = Vec::new();
+    for idx in 0..4usize {
+        let client = h.http.clone();
+        let base = h.base_url.clone();
+        let size = if idx == 0 { 768 * 1024 } else { 256 * 1024 };
+        let payload = deterministic_payload(size);
+        let expected_sha = sha256_hex(&payload);
+        let key = format!("soldr/2027/1/concurrent-{idx}.tar");
+        tasks.push(tokio::spawn(async move {
+            let reg: RegisterResponse = client
+                .post(format!("{base}/v1/artifacts/register"))
+                .json(&RegisterRequest {
+                    key: key.clone(),
+                    expected_size: Some(payload.len() as u64),
+                    expected_sha256: Some(expected_sha.clone()),
+                    ttl_secs: Some(600),
+                    content_type: None,
+                })
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+
+            let chunk_resp = client
+                .post(format!("{base}/v1/upload-chunk/{key}"))
+                .header("x-upload-id", &reg.upload_id)
+                .header("x-upload-offset", "0")
+                .body(payload.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(chunk_resp.status(), StatusCode::OK);
+
+            let comp_resp = client
+                .post(format!("{base}/v1/upload-complete/{key}"))
+                .header("x-upload-id", &reg.upload_id)
+                .header("x-artifact-sha256", &expected_sha)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(comp_resp.status(), StatusCode::OK);
+            let comp: UploadCompleteResponse = comp_resp.json().await.unwrap();
+            assert_eq!(comp.sha256, expected_sha);
+            assert_eq!(comp.size_bytes, payload.len() as u64);
+            (key, payload)
+        }));
+    }
+
+    for t in tasks {
+        let (key, payload) = t.await.unwrap();
+        assert_eq!(h.store.get_bytes(&key).unwrap(), payload);
+    }
+
+    let peak = h.store.peak_concurrent_upload_parts();
+    assert!(
+        peak <= 2,
+        "global R2 part semaphore must cap concurrent UploadPart calls at 2, observed peak={peak}"
+    );
+    assert!(
+        peak >= 1,
+        "expected at least 1 stream-through UploadPart call"
+    );
+}
+
+/// 28. Issue #9: Terminal (`Ready`/`Failed`) metadata pruning bounds `ArtifactRegistry::entries`
+///     without touching active/in-flight entries, and `/v1/admin/summary` + `/metrics` expose
+///     `process_rss_bytes` and fire `process_rss_high` warning when RSS > `rss_warn_bytes`.
+#[tokio::test]
+async fn adv_28_terminal_metadata_pruning_and_process_rss_slo_alerts() {
+    let auth = AuthConfig::from_raw_tokens(
+        vec!["up-tok".into()],
+        vec!["dl-tok".into()],
+        vec!["adm-tok".into()],
+    );
+    let h = TestHarness::start_with_auth(auth, |rcfg, _| {
+        rcfg.max_terminal_entries = 3;
+        rcfg.terminal_metadata_retention = Duration::from_millis(180);
+        rcfg.rss_warn_bytes = 384 * 1024 * 1024;
+    })
+    .await;
+
+    // Keep 1 Pending and 1 active Uploading entry in-flight — pruning MUST NOT touch either.
+    let pending_key = "soldr/2028/1/active-pending.tar";
+    let reg_pending = h
+        .http
+        .post(h.url("/v1/artifacts/register"))
+        .bearer_auth("up-tok")
+        .json(&RegisterRequest {
+            key: pending_key.into(),
+            expected_size: Some(4096),
+            expected_sha256: None,
+            ttl_secs: Some(600),
+            content_type: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_pending.status(), StatusCode::CREATED);
+
+    let uploading_key = "soldr/2028/1/active-uploading.tar";
+    let chunk0 = h
+        .http
+        .post(h.url(&format!("/v1/upload-chunk/{uploading_key}")))
+        .bearer_auth("up-tok")
+        .header("x-upload-offset", "0")
+        .body(vec![0xABu8; 4096])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chunk0.status(), StatusCode::OK);
+
+    // Upload 6 completed artifacts so terminal entries exceed `max_terminal_entries = 3`.
+    for i in 0..6usize {
+        let key = format!("soldr/2028/1/ready-{i}.tar");
+        let resp = h
+            .http
+            .put(h.url(&format!("/v1/upload/{key}")))
+            .bearer_auth("up-tok")
+            .body(vec![i as u8; 1024])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // Wait briefly for async spool unlinks, then ensure terminal entries are capped at <= 3
+    // (opportunistic pruning during uploads + explicit prune keeps active entries untouched).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = h.state.registry.prune_terminal_entries().await;
+    {
+        let map = h.state.registry.entries.read().await;
+        assert!(
+            map.contains_key(pending_key),
+            "Pending entry must not be pruned"
+        );
+        assert!(
+            map.contains_key(uploading_key),
+            "Uploading entry must not be pruned"
+        );
+        assert_eq!(
+            map.len(),
+            5,
+            "expected 2 active + 3 capped terminal entries, got {}",
+            map.len()
+        );
+    }
+
+    // After retention window elapses, janitor sweep prunes ALL remaining idle terminal entries,
+    // leaving only the 2 active in-flight entries!
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let sweep_resp = h
+        .http
+        .post(h.url("/v1/admin/janitor/sweep"))
+        .bearer_auth("adm-tok")
+        .json(&SweepRequest {
+            dry_run: false,
+            include_r2: Some(false),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sweep_resp.status(), StatusCode::OK);
+    {
+        let map = h.state.registry.entries.read().await;
+        assert_eq!(map.len(), 2, "only the 2 active entries should remain");
+        assert!(map.contains_key(pending_key));
+        assert!(map.contains_key(uploading_key));
+    }
+
+    // Pruned `Ready` artifact still transparently hydrates from R2 on GET!
+    let hydrated = h
+        .http
+        .get(h.url("/v1/artifacts/soldr/2028/1/ready-0.tar"))
+        .bearer_auth("dl-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hydrated.status(), StatusCode::FOUND);
+
+    // Check `process_rss_bytes` in /v1/admin/summary and /metrics.
+    let summary: AdminSummaryResponse = h
+        .http
+        .get(h.url("/v1/admin/summary"))
+        .bearer_auth("adm-tok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    #[cfg(target_os = "linux")]
+    assert!(
+        summary.process_rss_bytes.unwrap_or(0) > 0,
+        "Linux /proc/self/statm must populate process_rss_bytes"
+    );
+
+    let metrics_txt = h
+        .http
+        .get(h.url("/metrics"))
+        .bearer_auth("dl-tok")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    #[cfg(target_os = "linux")]
+    assert!(metrics_txt.contains("forge_artifacts_process_rss_bytes "));
+
+    // Override RSS above `rss_warn_bytes` (384 MiB) -> `process_rss_high` warning alert fires!
+    h.state
+        .registry
+        .stats
+        .set_process_rss_override(Some(Some(420 * 1024 * 1024)));
+    let degraded: AdminSummaryResponse = h
+        .http
+        .get(h.url("/v1/admin/summary"))
+        .bearer_auth("adm-tok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(degraded.status, "degraded");
+    assert_eq!(degraded.process_rss_bytes, Some(420 * 1024 * 1024));
+    assert!(
+        degraded
+            .alerts
+            .iter()
+            .any(|a| a.code == "process_rss_high" && a.severity == "warning"),
+        "expected process_rss_high warning alert, got {:?}",
+        degraded.alerts
+    );
+    let metrics_override = h
+        .http
+        .get(h.url("/metrics"))
+        .bearer_auth("dl-tok")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(metrics_override.contains("forge_artifacts_process_rss_bytes 440401920"));
+}
+
+/// 29. Issue #10: `DELETE /v1/artifacts/prefix/{*prefix}` enforces token scope isolation (`403`
+///     on broader or sibling prefixes), minimum 2-segment depth guard (`400` prevents accidental
+///     bucket wipes), deletes matching R2 objects + idle entries, and preserves in-flight entries.
+#[tokio::test]
+async fn adv_29_prefix_purge_auth_isolation_depth_guard_and_reclaim() {
+    let oidc_secret = b"prefix-purge-oidc-signing-secret";
+    let oidc_cfg = OidcConfig::new(
+        oidc_secret.to_vec(),
+        None,
+        vec!["forge-ci".into()],
+        None,
+        Some(3600),
+    );
+    let auth = AuthConfig::from_raw_tokens(
+        vec!["global-up".into()],
+        vec!["global-dl".into()],
+        vec!["global-adm".into()],
+    )
+    .with_scoped_tokens(vec![ScopedTokenConfig {
+        token: "repo-soldr-tok".into(),
+        role: Role::Upload,
+        key_prefixes: Some(vec!["soldr/".into()]),
+        subject: Some("forge-ci/soldr".into()),
+    }])
+    .with_oidc(OidcExchange::new(oidc_cfg).unwrap());
+
+    let (oidc_run_tok, _) = mint_scoped_token(
+        oidc_secret,
+        Role::Upload,
+        vec!["soldr/12345/".into(), "forge-ci/soldr/12345/".into()],
+        "forge-ci/soldr:run/12345".into(),
+        3600,
+    );
+
+    let h = TestHarness::start_with_auth(auth, |_, _| {}).await;
+
+    // Seed objects across run 12345 (root + sub-prefix), run 99999, and another repo.
+    let uploads = [
+        ("soldr/12345/a.tar", vec![1u8; 2000]),
+        ("soldr/12345/sub/b.tar", vec![2u8; 3000]),
+        ("soldr/12345/sub/c.tar", vec![3u8; 1500]),
+        ("soldr/99999/keep.tar", vec![4u8; 4000]),
+        ("other/12345/keep.tar", vec![5u8; 5000]),
+    ];
+    for (key, body) in &uploads {
+        let resp = h
+            .http
+            .put(h.url(&format!("/v1/upload/{key}")))
+            .bearer_auth("global-up")
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // Also keep an active `Pending` entry under `soldr/12345/` — idle-entry removal must leave it safe.
+    let inflight_key = "soldr/12345/inflight.tar";
+    let reg = h
+        .http
+        .post(h.url("/v1/artifacts/register"))
+        .bearer_auth(&oidc_run_tok)
+        .json(&RegisterRequest {
+            key: inflight_key.into(),
+            expected_size: Some(1024),
+            expected_sha256: None,
+            ttl_secs: Some(600),
+            content_type: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), StatusCode::CREATED);
+
+    // 1. Unauthenticated -> 401; Download-only -> 403.
+    assert_eq!(
+        h.http
+            .delete(h.url("/v1/artifacts/prefix/soldr/12345"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        h.http
+            .delete(h.url("/v1/artifacts/prefix/soldr/12345"))
+            .bearer_auth("global-dl")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 2. OIDC run-scoped token MUST get 403 on broader prefix (`soldr/`), sibling run (`soldr/99999`),
+    //    and another repo (`other/12345`).
+    for forbidden_path in [
+        "/v1/artifacts/prefix/soldr/",
+        "/v1/artifacts/prefix/soldr",
+        "/v1/artifacts/prefix/soldr/99999",
+        "/v1/artifacts/prefix/soldr/123456",
+        "/v1/artifacts/prefix/other/12345",
+    ] {
+        assert_eq!(
+            h.http
+                .delete(h.url(forbidden_path))
+                .bearer_auth(&oidc_run_tok)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN,
+            "OIDC token must receive 403 for {forbidden_path}"
+        );
+    }
+
+    // 3. Depth guard (`400 Bad Request`) refuses single-segment or empty prefixes even for Admin/repo tokens!
+    for broad_path in [
+        "/v1/artifacts/prefix",
+        "/v1/artifacts/prefix/soldr",
+        "/v1/artifacts/prefix/soldr/",
+    ] {
+        assert_eq!(
+            h.http
+                .delete(h.url(broad_path))
+                .bearer_auth("global-adm")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST,
+            "admin must receive 400 depth-guard rejection for {broad_path}"
+        );
+    }
+    assert_eq!(
+        h.http
+            .delete(h.url("/v1/artifacts/prefix/soldr"))
+            .bearer_auth("repo-soldr-tok")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 4. Traversal prefix (sent over raw TCP so client URL parser does not normalize `..`) -> 400 Bad Request.
+    {
+        let mut raw = TcpStream::connect(h.addr).await.unwrap();
+        let req = format!(
+            "DELETE /v1/artifacts/prefix/soldr/12345/../99999 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {oidc_run_tok}\r\nConnection: close\r\n\r\n"
+        );
+        raw.write_all(req.as_bytes()).await.unwrap();
+        let mut resp_buf = Vec::new();
+        raw.read_to_end(&mut resp_buf).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_buf);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 400"),
+            "raw traversal prefix must return 400, got: {resp_str}"
+        );
+    }
+    assert_eq!(
+        h.http
+            .delete(h.url("/v1/artifacts/prefix/soldr/12345/bad%20space"))
+            .bearer_auth(&oidc_run_tok)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 5. OIDC token purges sub-prefix `soldr/12345/sub` -> deletes 2 objects (4500 bytes).
+    let sub_resp = h
+        .http
+        .delete(h.url("/v1/artifacts/prefix/soldr/12345/sub"))
+        .bearer_auth(&oidc_run_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub_resp.status(), StatusCode::OK);
+    let sub_body: DeletePrefixResponse = sub_resp.json().await.unwrap();
+    assert_eq!(sub_body.prefix, "soldr/12345/sub/");
+    assert_eq!(sub_body.deleted_r2_objects, 2);
+    assert_eq!(sub_body.deleted_entries, 2);
+    assert_eq!(sub_body.bytes_reclaimed, 4500);
+    assert!(h.store.get_bytes("soldr/12345/sub/b.tar").is_none());
+    assert!(h.store.get_bytes("soldr/12345/a.tar").is_some());
+
+    // 6. OIDC token purges run prefix `soldr/12345/` -> deletes remaining `a.tar` (2000 bytes),
+    //    preserves active `inflight.tar`, `soldr/99999/keep.tar`, and `other/12345/keep.tar`!
+    let run_resp = h
+        .http
+        .delete(h.url("/v1/artifacts/prefix/soldr/12345/"))
+        .bearer_auth(&oidc_run_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(run_resp.status(), StatusCode::OK);
+    let run_body: DeletePrefixResponse = run_resp.json().await.unwrap();
+    assert_eq!(run_body.prefix, "soldr/12345/");
+    assert_eq!(run_body.deleted_r2_objects, 1);
+    assert_eq!(run_body.deleted_entries, 1);
+    assert_eq!(run_body.bytes_reclaimed, 2000);
+    assert!(h.store.get_bytes("soldr/12345/a.tar").is_none());
+    assert!(h.store.get_bytes("soldr/99999/keep.tar").is_some());
+    assert!(h.store.get_bytes("other/12345/keep.tar").is_some());
+    assert!(
+        h.state
+            .registry
+            .entries
+            .read()
+            .await
+            .contains_key(inflight_key),
+        "in-flight Pending entry must remain untouched by prefix purge"
+    );
+
+    // 7. Single-key DELETE `/v1/artifacts/{*key}` still routes and works cleanly.
+    let single_del = h
+        .http
+        .delete(h.url("/v1/artifacts/soldr/99999/keep.tar"))
+        .bearer_auth("repo-soldr-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(single_del.status(), StatusCode::OK);
+    assert!(h.store.get_bytes("soldr/99999/keep.tar").is_none());
+}
+
+/// 30. Issues #8 + #10: Per-upload TTL via `X-Artifact-Ttl-Secs` header and JSON `ttl_secs`
+///     (clamped to `max_ttl_secs`) on `POST /v1/upload-init/{*key}` and `POST /v1/direct-r2/init/{*key}`
+///     is persisted into R2 metadata, and direct-R2 counters (`direct_r2_uploads_completed`,
+///     `direct_r2_bytes_uploaded`, `direct_r2_fallbacks_to_relay`) are exposed in `ArtifactMetrics`,
+///     `GET /v1/admin/summary`, and `GET /metrics`.
+#[tokio::test]
+async fn adv_30_per_upload_ttl_and_direct_r2_telemetry_counters() {
+    #[derive(serde::Deserialize)]
+    struct MockR2Q {
+        #[serde(rename = "uploadId")]
+        upload_id: String,
+        #[serde(rename = "partNumber")]
+        part_number: u32,
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let r2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let r2_addr = r2_listener.local_addr().unwrap();
+    let store = Arc::new(InMemoryObjectStore::new(format!(
+        "http://{r2_addr}/forge-ci-artifacts"
+    )));
+    let s_put = store.clone();
+    let r2_router = axum::Router::new().route(
+        "/forge-ci-artifacts/{*key}",
+        axum::routing::put(
+            move |axum::extract::Path(key): axum::extract::Path<String>,
+                  axum::extract::Query(q): axum::extract::Query<MockR2Q>,
+                  body: Bytes| {
+                let st = s_put.clone();
+                async move {
+                    let etag = ObjectStore::upload_part(
+                        st.as_ref(),
+                        &key,
+                        &q.upload_id,
+                        q.part_number,
+                        body,
+                    )
+                    .await
+                    .unwrap();
+                    axum::response::Response::builder()
+                        .status(axum::http::StatusCode::OK)
+                        .header("etag", etag)
+                        .body(axum::body::Body::empty())
+                        .unwrap()
+                }
+            },
+        ),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(r2_listener, r2_router).await;
+    });
+
+    let auth = AuthConfig::from_raw_tokens(
+        vec!["up-tok".into()],
+        vec!["dl-tok".into()],
+        vec!["adm-tok".into()],
+    );
+    let max_ttl = 3600u64;
+    let rcfg = RegistryConfig {
+        spool_dir: tmp.path().join("spool"),
+        default_ttl_secs: 1800,
+        max_ttl_secs: max_ttl,
+        r2_part_size: 64 * 1024,
+        direct_r2_min_bytes: 128 * 1024,
+        ..Default::default()
+    };
+    let registry = Arc::new(ArtifactRegistry::new(rcfg, store.clone()).await.unwrap());
+    let state = AppState {
+        registry,
+        auth: Arc::new(auth),
+        janitor: JanitorConfig::default(),
+    };
+    let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = srv_listener.local_addr().unwrap();
+    let serve_state = state.clone();
+    tokio::spawn(async move {
+        let _ = serve_on_listener(srv_listener, serve_state).await;
+    });
+    let base = format!("http://{srv_addr}");
+    let http = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap();
+
+    // 1. POST /v1/upload-init/{*key} with X-Artifact-Ttl-Secs header (empty body) -> persisted to R2!
+    let t_before = Utc::now();
+    let key_hdr = "soldr/2030/1/init-hdr-ttl.tar";
+    let init_hdr_resp = http
+        .post(format!("{base}/v1/upload-init/{key_hdr}"))
+        .bearer_auth("up-tok")
+        .header("x-artifact-ttl-secs", "180")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(init_hdr_resp.status(), StatusCode::CREATED);
+    let reg_hdr: RegisterResponse = init_hdr_resp.json().await.unwrap();
+    let up_hdr = http
+        .post(format!("{base}/v1/upload-chunk/{key_hdr}"))
+        .bearer_auth("up-tok")
+        .header("x-upload-id", &reg_hdr.upload_id)
+        .header("x-upload-offset", "0")
+        .body(vec![0x11u8; 4096])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up_hdr.status(), StatusCode::OK);
+    let comp_hdr = http
+        .post(format!("{base}/v1/upload-complete/{key_hdr}"))
+        .bearer_auth("up-tok")
+        .header("x-upload-id", &reg_hdr.upload_id)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(comp_hdr.status(), StatusCode::OK);
+
+    let head_hdr = store.head_object(key_hdr).await.unwrap().unwrap();
+    let ttl_hdr_actual = (head_hdr.expires_at.unwrap() - t_before).num_seconds();
+    assert!(
+        (170..=195).contains(&ttl_hdr_actual),
+        "expected ~180s TTL persisted to R2, got {ttl_hdr_actual}s"
+    );
+
+    // 2. POST /v1/upload-init/{*key} with excessive JSON ttl_secs -> clamped to max_ttl_secs!
+    let key_clamped = "soldr/2030/1/init-clamped-ttl.tar";
+    let init_clamped: RegisterResponse = http
+        .post(format!("{base}/v1/upload-init/{key_clamped}"))
+        .bearer_auth("up-tok")
+        .json(&serde_json::json!({ "ttl_secs": 999_999 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let exp_clamped = chrono::DateTime::parse_from_rfc3339(&init_clamped.expires_at)
+        .unwrap()
+        .with_timezone(&Utc);
+    let clamped_secs = (exp_clamped - t_before).num_seconds();
+    assert!(
+        (3590..=3615).contains(&clamped_secs),
+        "expected TTL clamped to max_ttl_secs (3600s), got {clamped_secs}s"
+    );
+
+    // 3. Direct-R2 fallback #1: small artifact (< direct_r2_min_bytes).
+    let small_fb: DirectR2InitResponse = http
+        .post(format!("{base}/v1/direct-r2/init/soldr/2030/1/small.tar"))
+        .bearer_auth("up-tok")
+        .json(&DirectR2InitRequest {
+            size_bytes: 16 * 1024,
+            sha256: None,
+            content_type: None,
+            ttl_secs: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(
+        small_fb,
+        DirectR2InitResponse::RelayChunked { .. }
+    ));
+
+    // 4. Direct-R2 fallback #2: active stream_lease waiter.
+    let waiter_key = "soldr/2030/1/waiter.tar";
+    let _ = http
+        .post(format!("{base}/v1/upload-init/{waiter_key}"))
+        .bearer_auth("up-tok")
+        .json(&serde_json::json!({ "expected_size": 160 * 1024 }))
+        .send()
+        .await
+        .unwrap();
+    let _ = http
+        .post(format!("{base}/v1/lease/{waiter_key}"))
+        .bearer_auth("dl-tok")
+        .send()
+        .await
+        .unwrap();
+    let waiter_fb: DirectR2InitResponse = http
+        .post(format!("{base}/v1/direct-r2/init/{waiter_key}"))
+        .bearer_auth("up-tok")
+        .json(&DirectR2InitRequest {
+            size_bytes: 160 * 1024,
+            sha256: None,
+            content_type: None,
+            ttl_secs: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(
+        waiter_fb,
+        DirectR2InitResponse::RelayChunked { .. }
+    ));
+
+    // 5. Direct-R2 upload #1 with X-Artifact-Ttl-Secs header (240s) + idempotent second complete!
+    let p1 = deterministic_payload(160 * 1024);
+    let sha1 = sha256_hex(&p1);
+    let d1_key = "soldr/2030/1/direct-hdr-ttl.tar";
+    let t_d1 = Utc::now();
+    let d1_init: DirectR2InitResponse = http
+        .post(format!("{base}/v1/direct-r2/init/{d1_key}"))
+        .bearer_auth("up-tok")
+        .header("x-artifact-ttl-secs", "240")
+        .json(&DirectR2InitRequest {
+            size_bytes: p1.len() as u64,
+            sha256: Some(sha1.clone()),
+            content_type: Some("application/x-tar".into()),
+            ttl_secs: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (d1_uid, d1_parts) = match d1_init {
+        DirectR2InitResponse::DirectR2 {
+            upload_id, parts, ..
+        } => (upload_id, parts),
+        other => panic!("expected DirectR2, got {other:?}"),
+    };
+    let mut d1_done_parts = Vec::new();
+    for p in d1_parts {
+        let slice = p1[p.offset as usize..(p.offset + p.size) as usize].to_vec();
+        let r = http.put(&p.url).body(slice).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let etag = r
+            .headers()
+            .get("etag")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        d1_done_parts.push(DirectR2CompletedPart {
+            part_number: p.part_number,
+            etag,
+        });
+    }
+    let complete_req = DirectR2CompleteRequest {
+        upload_id: d1_uid,
+        parts: d1_done_parts,
+        sha256: Some(sha1),
+        size_bytes: Some(p1.len() as u64),
+    };
+    assert_eq!(
+        http.post(format!("{base}/v1/direct-r2/complete/{d1_key}"))
+            .bearer_auth("up-tok")
+            .json(&complete_req)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    // Idempotent replay MUST NOT double-count direct_r2_uploads_completed or bytes!
+    assert_eq!(
+        http.post(format!("{base}/v1/direct-r2/complete/{d1_key}"))
+            .bearer_auth("up-tok")
+            .json(&complete_req)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let head_d1 = store.head_object(d1_key).await.unwrap().unwrap();
+    let d1_ttl_actual = (head_d1.expires_at.unwrap() - t_d1).num_seconds();
+    assert!(
+        (230..=255).contains(&d1_ttl_actual),
+        "expected ~240s header TTL persisted to R2 direct upload, got {d1_ttl_actual}s"
+    );
+
+    // 6. Direct-R2 upload #2 with JSON ttl_secs (clamped to max_ttl_secs).
+    let p2 = deterministic_payload(140 * 1024);
+    let sha2 = sha256_hex(&p2);
+    let d2_key = "soldr/2030/1/direct-json-ttl.tar";
+    let t_d2 = Utc::now();
+    let d2_init: DirectR2InitResponse = http
+        .post(format!("{base}/v1/direct-r2/init/{d2_key}"))
+        .bearer_auth("up-tok")
+        .json(&DirectR2InitRequest {
+            size_bytes: p2.len() as u64,
+            sha256: Some(sha2.clone()),
+            content_type: None,
+            ttl_secs: Some(999_999),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (d2_uid, d2_parts) = match d2_init {
+        DirectR2InitResponse::DirectR2 {
+            upload_id, parts, ..
+        } => (upload_id, parts),
+        other => panic!("expected DirectR2, got {other:?}"),
+    };
+    let mut d2_done_parts = Vec::new();
+    for p in d2_parts {
+        let slice = p2[p.offset as usize..(p.offset + p.size) as usize].to_vec();
+        let r = http.put(&p.url).body(slice).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let etag = r
+            .headers()
+            .get("etag")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        d2_done_parts.push(DirectR2CompletedPart {
+            part_number: p.part_number,
+            etag,
+        });
+    }
+    assert_eq!(
+        http.post(format!("{base}/v1/direct-r2/complete/{d2_key}"))
+            .bearer_auth("up-tok")
+            .json(&DirectR2CompleteRequest {
+                upload_id: d2_uid,
+                parts: d2_done_parts,
+                sha256: Some(sha2),
+                size_bytes: Some(p2.len() as u64),
+            })
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let head_d2 = store.head_object(d2_key).await.unwrap().unwrap();
+    let d2_ttl_actual = (head_d2.expires_at.unwrap() - t_d2).num_seconds();
+    assert!(
+        (3590..=3615).contains(&d2_ttl_actual),
+        "expected JSON TTL clamped to 3600s in R2 direct upload, got {d2_ttl_actual}s"
+    );
+
+    // 7. Verify Issue #8 direct-R2 counters in ArtifactMetrics, /v1/admin/summary, and /metrics!
+    let expected_direct_bytes = (p1.len() + p2.len()) as u64;
+    let m = state.registry.metrics_snapshot();
+    assert_eq!(m.direct_r2_uploads_completed, 2);
+    assert_eq!(m.direct_r2_bytes_uploaded, expected_direct_bytes);
+    assert_eq!(m.direct_r2_fallbacks_to_relay, 2);
+
+    let summary: AdminSummaryResponse = http
+        .get(format!("{base}/v1/admin/summary"))
+        .bearer_auth("adm-tok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(summary.counters.direct_r2_uploads_completed, 2);
+    assert_eq!(
+        summary.counters.direct_r2_bytes_uploaded,
+        expected_direct_bytes
+    );
+    assert_eq!(summary.counters.direct_r2_fallbacks_to_relay, 2);
+
+    let metrics_txt = http
+        .get(format!("{base}/metrics"))
+        .bearer_auth("dl-tok")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(metrics_txt.contains("forge_artifacts_direct_r2_uploads_completed_total 2"));
+    assert!(metrics_txt.contains(&format!(
+        "forge_artifacts_direct_r2_bytes_uploaded_total {expected_direct_bytes}"
+    )));
+    assert!(metrics_txt.contains("forge_artifacts_direct_r2_fallbacks_to_relay_total 2"));
 }
 
 /// Reproducible benchmark harness comparing (1) sequential chunked + deferred R2 commit,

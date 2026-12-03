@@ -33,6 +33,7 @@ COPY --from=builder /src/target/release/forge-artifact /usr/local/bin/forge-arti
 USER app
 ENV PORT=8080
 ENV SPOOL_DIR=/var/data/spool
+ENV MALLOC_ARENA_MAX=2
 EXPOSE 8080
 
 ENTRYPOINT ["/usr/local/bin/forge-artifacts-server"]

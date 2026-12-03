@@ -3,8 +3,9 @@ pub mod client;
 pub mod daemon;
 
 pub use chunked::{
-    build_chunk_plan, upload_file_chunked, ChunkedUploadError, ChunkedUploadOptions,
-    ChunkedUploadRequest, DEFAULT_FIRST_CHUNK_SIZE, DEFAULT_MAX_IN_FLIGHT_CHUNKS,
+    build_chunk_plan, upload_file_chunked, upload_file_with_mode, ChunkedUploadError,
+    ChunkedUploadOptions, ChunkedUploadRequest, UploadMode, UploadOutcome,
+    DEFAULT_DIRECT_R2_MIN_BYTES, DEFAULT_FIRST_CHUNK_SIZE, DEFAULT_MAX_IN_FLIGHT_CHUNKS,
     DEFAULT_UPLOAD_CHUNK_SIZE,
 };
 pub use client::{
@@ -14,7 +15,8 @@ pub use client::{
     ZSTD_MAGIC,
 };
 pub use daemon::{
-    build_daemon_router, build_peer_router, CachedBlob, DaemonConfig, DaemonState, HandoffRequest,
-    HandoffResponse, JobRecord, JobStatus, UploadPriority, DEFAULT_LOCAL_CACHE_MAX_BYTES,
-    DEFAULT_LOCAL_CACHE_TTL_SECS, PEER_HOP_HEADER,
+    build_daemon_router, build_peer_router, CachedBlob, DaemonConfig, DaemonMetrics, DaemonState,
+    HandoffRequest, HandoffResponse, JobRecord, JobStatus, UploadPriority,
+    DEFAULT_LOCAL_CACHE_MAX_BYTES, DEFAULT_LOCAL_CACHE_TTL_SECS,
+    DEFAULT_MAX_RETAINED_TERMINAL_JOBS, DEFAULT_TERMINAL_JOB_RETENTION_SECS, PEER_HOP_HEADER,
 };

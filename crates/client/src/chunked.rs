@@ -1,3 +1,4 @@
+use std::fmt;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -5,15 +6,17 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use forge_artifacts_core::{
-    ArtifactPhase, RegisterRequest, RegisterResponse, UploadChunkResponse, UploadCompleteResponse,
+    ArtifactPhase, DirectR2CompleteRequest, DirectR2CompletedPart, DirectR2InitRequest,
+    DirectR2InitResponse, DirectR2PartUrl, RegisterRequest, RegisterResponse, UploadChunkResponse,
+    UploadCompleteResponse,
 };
-use reqwest::{Client, StatusCode};
-use serde::Deserialize;
+use reqwest::{header, Client, StatusCode};
+use serde::{Deserialize, Serialize};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
-use tracing::warn;
+use tracing::{debug, info, warn};
 
 /// Default first HTTP chunk size (512 KiB) so byte 0 crosses Render/Cloudflare edge proxies
 /// in `< 0.5s` and wakes stalled cut-through downloaders immediately.
@@ -26,15 +29,53 @@ pub const DEFAULT_UPLOAD_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 /// Default maximum concurrent in-flight chunk uploads after chunk 0 succeeds.
 pub const DEFAULT_MAX_IN_FLIGHT_CHUNKS: usize = 3;
 
+/// Default minimum artifact size in bytes (8 MiB) to attempt hybrid direct-to-R2 presigned
+/// multipart upload before falling back to pipelined chunked relay.
+pub const DEFAULT_DIRECT_R2_MIN_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Telemetry indicator for which upload transport completed an artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadMode {
+    DirectR2,
+    RelayChunked,
+}
+
+impl UploadMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::DirectR2 => "direct_r2",
+            Self::RelayChunked => "relay_chunked",
+        }
+    }
+}
+
+impl fmt::Display for UploadMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Completed upload response enriched with transport telemetry (`direct_r2` vs `relay_chunked`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadOutcome {
+    #[serde(flatten)]
+    pub response: UploadCompleteResponse,
+    pub mode: UploadMode,
+}
+
 #[derive(Debug, Clone)]
 pub struct ChunkedUploadOptions {
     /// Size of chunk 0 (default 512 KiB) for fast first-byte delivery to stalled readers.
     pub first_chunk_size: usize,
     /// Size of steady-state chunks after chunk 0 (default 8 MiB).
     pub chunk_size: usize,
-    /// Maximum number of concurrent in-flight chunk uploads after chunk 0 (default 3).
-    /// Automatically degrades to 1 if a legacy server returns `409 offset_mismatch`.
+    /// Maximum number of concurrent in-flight chunk/part uploads (default 3).
+    /// Automatically degrades to 1 on chunked relay if a legacy server returns `409 offset_mismatch`.
     pub max_in_flight_chunks: usize,
+    /// Minimum artifact size in bytes to attempt `POST /v1/direct-r2/init/{key}` presigned
+    /// multipart upload directly to R2 (default 8 MiB; `0` disables direct-to-R2).
+    pub direct_r2_min_bytes: u64,
     pub max_chunk_retries: usize,
     pub initial_chunk_backoff: Duration,
     pub max_complete_retries: usize,
@@ -47,6 +88,7 @@ impl Default for ChunkedUploadOptions {
             first_chunk_size: DEFAULT_FIRST_CHUNK_SIZE,
             chunk_size: DEFAULT_UPLOAD_CHUNK_SIZE,
             max_in_flight_chunks: DEFAULT_MAX_IN_FLIGHT_CHUNKS,
+            direct_r2_min_bytes: DEFAULT_DIRECT_R2_MIN_BYTES,
             max_chunk_retries: 5,
             initial_chunk_backoff: Duration::from_secs(1),
             max_complete_retries: 5,
@@ -462,21 +504,548 @@ async fn send_complete_request(
     })
 }
 
-/// Upload a local file using adaptive HTTP chunks (`512 KiB` first chunk -> `8 MiB` steady-state)
-/// and pipelined concurrent chunk uploads (`max_in_flight_chunks`, default 3) followed by
-/// `POST /v1/upload-complete/{key}`, with automatic `409 expected_offset` degradation to
-/// sequential mode for legacy server compatibility and 0-byte file support.
-pub async fn upload_file_chunked(
+enum DirectR2InitOutcome {
+    DirectR2 {
+        upload_id: String,
+        r2_upload_id: String,
+        parts: Vec<DirectR2PartUrl>,
+    },
+    FallbackRelay {
+        upload_id: Option<String>,
+    },
+    AlreadyReady(UploadCompleteResponse),
+}
+
+async fn try_init_direct_r2(
     http: &Client,
+    clean_base: &str,
+    clean_key: &str,
+    req: &ChunkedUploadRequest<'_>,
+    opts: &ChunkedUploadOptions,
+) -> Result<DirectR2InitOutcome, ChunkedUploadError> {
+    let init_url = format!("{clean_base}/v1/direct-r2/init/{clean_key}");
+    let init_body = DirectR2InitRequest {
+        size_bytes: req.size_bytes,
+        sha256: Some(req.sha256.to_string()),
+        content_type: Some(req.content_type.to_string()),
+        ttl_secs: req.ttl_secs,
+    };
+
+    let mut r = http
+        .post(&init_url)
+        .timeout(Duration::from_secs(30))
+        .json(&init_body);
+    if let Some(tok) = req.token.filter(|t| !t.is_empty()) {
+        r = r.bearer_auth(tok);
+    }
+
+    let resp = r.send().await.map_err(|e| ChunkedUploadError::Retryable {
+        status: None,
+        message: format!("direct-r2/init network error: {e}"),
+    })?;
+    let status = resp.status();
+
+    if status.is_success() {
+        let parsed = resp.json::<DirectR2InitResponse>().await.map_err(|e| {
+            ChunkedUploadError::Retryable {
+                status: Some(status.as_u16()),
+                message: format!("invalid direct-r2/init response JSON: {e}"),
+            }
+        })?;
+        return match parsed {
+            DirectR2InitResponse::DirectR2 {
+                upload_id,
+                r2_upload_id,
+                parts,
+                ..
+            } => {
+                if parts.is_empty() {
+                    return Err(ChunkedUploadError::Retryable {
+                        status: Some(status.as_u16()),
+                        message: "direct-r2/init returned empty parts list".to_string(),
+                    });
+                }
+                Ok(DirectR2InitOutcome::DirectR2 {
+                    upload_id,
+                    r2_upload_id,
+                    parts,
+                })
+            }
+            DirectR2InitResponse::RelayChunked {
+                upload_id, reason, ..
+            } => {
+                debug!(
+                    key = clean_key,
+                    reason = %reason,
+                    "server selected relay_chunked; falling back to pipelined chunked relay"
+                );
+                Ok(DirectR2InitOutcome::FallbackRelay { upload_id })
+            }
+        };
+    }
+
+    // Older servers that do not expose `/v1/direct-r2/init` return 404/405/501:
+    // seamlessly fall back to pipelined chunked relay.
+    if matches!(
+        status,
+        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+    ) {
+        debug!(
+            key = clean_key,
+            status = status.as_u16(),
+            "direct-r2/init unsupported by server; falling back to pipelined chunked relay"
+        );
+        return Ok(DirectR2InitOutcome::FallbackRelay { upload_id: None });
+    }
+
+    let body = resp.text().await.unwrap_or_default();
+    let st_u16 = status.as_u16();
+    if status == StatusCode::CONFLICT {
+        if let Ok(done) = send_complete_request(http, clean_base, clean_key, None, req, opts).await
+        {
+            return Ok(DirectR2InitOutcome::AlreadyReady(done));
+        }
+        return Err(ChunkedUploadError::Retryable {
+            status: Some(st_u16),
+            message: format!("direct-r2/init HTTP {status}: {body}"),
+        });
+    }
+    if is_non_retryable_status(status) {
+        return Err(ChunkedUploadError::Fatal {
+            status: Some(st_u16),
+            message: format!("direct-r2/init HTTP {status}: {body}"),
+        });
+    }
+    Err(ChunkedUploadError::Retryable {
+        status: Some(st_u16),
+        message: format!("direct-r2/init HTTP {status}: {body}"),
+    })
+}
+
+#[derive(Clone)]
+struct DirectR2PartContext {
+    http: Client,
+    file_path: PathBuf,
+    clean_key: String,
+    size_bytes: u64,
+    max_chunk_retries: usize,
+    initial_chunk_backoff: Duration,
+    test_chunk_delay: Option<Duration>,
+}
+
+async fn upload_single_r2_part_with_retries(
+    ctx: &DirectR2PartContext,
+    part: DirectR2PartUrl,
+) -> Result<DirectR2CompletedPart, ChunkedUploadError> {
+    let end = part.offset.saturating_add(part.size);
+    if part.size == 0 || end > ctx.size_bytes {
+        return Err(ChunkedUploadError::Fatal {
+            status: None,
+            message: format!(
+                "invalid direct-r2 part {} range [{}..{}) for file size {}",
+                part.part_number, part.offset, end, ctx.size_bytes
+            ),
+        });
+    }
+    let part_len = usize::try_from(part.size).map_err(|_| ChunkedUploadError::Fatal {
+        status: None,
+        message: format!(
+            "direct-r2 part {} size {} exceeds usize",
+            part.part_number, part.size
+        ),
+    })?;
+    let part_bytes = read_slice_from_file(&ctx.file_path, part.offset, part_len).await?;
+    if part_bytes.len() != part_len {
+        return Err(ChunkedUploadError::Fatal {
+            status: None,
+            message: format!(
+                "short read on direct-r2 part {}: expected {} bytes, read {}",
+                part.part_number,
+                part_len,
+                part_bytes.len()
+            ),
+        });
+    }
+    if let Some(delay) = ctx.test_chunk_delay {
+        tokio::time::sleep(delay).await;
+    }
+
+    let mut backoff = ctx.initial_chunk_backoff;
+    let mut attempt = 0usize;
+
+    loop {
+        // CRITICAL: ZERO Authorization header on presigned Cloudflare R2 URLs!
+        let r = ctx
+            .http
+            .put(&part.url)
+            .timeout(Duration::from_secs(300))
+            .body(part_bytes.clone());
+
+        match r.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    let etag = resp
+                        .headers()
+                        .get(header::ETAG)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string());
+                    if let Some(etag) = etag {
+                        return Ok(DirectR2CompletedPart {
+                            part_number: part.part_number,
+                            etag,
+                        });
+                    }
+                    if attempt >= ctx.max_chunk_retries {
+                        return Err(ChunkedUploadError::Retryable {
+                            status: Some(status.as_u16()),
+                            message: format!(
+                                "direct-r2 part {} response missing ETag header",
+                                part.part_number
+                            ),
+                        });
+                    }
+                    attempt += 1;
+                    warn!(
+                        key = %ctx.clean_key,
+                        part_number = part.part_number,
+                        attempt,
+                        "direct-r2 part PUT succeeded without ETag; retrying part"
+                    );
+                } else {
+                    let body = resp.text().await.unwrap_or_default();
+                    let st_u16 = status.as_u16();
+                    // Expired presigned URL (403) or aborted multipart (404): bail immediately as
+                    // Retryable so the outer retry loop can re-init fresh presigned URLs.
+                    if matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) {
+                        return Err(ChunkedUploadError::Retryable {
+                            status: Some(st_u16),
+                            message: format!(
+                                "direct-r2 part {} HTTP {status}: {body}",
+                                part.part_number
+                            ),
+                        });
+                    }
+                    if matches!(
+                        status,
+                        StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE
+                    ) {
+                        return Err(ChunkedUploadError::Fatal {
+                            status: Some(st_u16),
+                            message: format!(
+                                "direct-r2 part {} HTTP {status}: {body}",
+                                part.part_number
+                            ),
+                        });
+                    }
+                    if attempt >= ctx.max_chunk_retries {
+                        return Err(ChunkedUploadError::Retryable {
+                            status: Some(st_u16),
+                            message: format!(
+                                "direct-r2 part {} failed after {} retries: HTTP {status}: {body}",
+                                part.part_number, ctx.max_chunk_retries
+                            ),
+                        });
+                    }
+                    attempt += 1;
+                    warn!(
+                        key = %ctx.clean_key,
+                        part_number = part.part_number,
+                        attempt,
+                        status = st_u16,
+                        "direct-r2 part PUT failed transiently; retrying part"
+                    );
+                }
+            }
+            Err(e) => {
+                if attempt >= ctx.max_chunk_retries {
+                    return Err(ChunkedUploadError::Retryable {
+                        status: None,
+                        message: format!(
+                            "direct-r2 part {} network error after {} retries: {e}",
+                            part.part_number, ctx.max_chunk_retries
+                        ),
+                    });
+                }
+                attempt += 1;
+                warn!(
+                    key = %ctx.clean_key,
+                    part_number = part.part_number,
+                    attempt,
+                    error = %e,
+                    "direct-r2 part PUT network error; retrying part"
+                );
+            }
+        }
+
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(30));
+    }
+}
+
+async fn send_direct_r2_complete(
+    http: &Client,
+    clean_base: &str,
+    clean_key: &str,
+    upload_id: &str,
+    parts: Vec<DirectR2CompletedPart>,
     req: &ChunkedUploadRequest<'_>,
     opts: &ChunkedUploadOptions,
 ) -> Result<UploadCompleteResponse, ChunkedUploadError> {
+    let complete_url = format!("{clean_base}/v1/direct-r2/complete/{clean_key}");
+    let payload = DirectR2CompleteRequest {
+        upload_id: upload_id.to_string(),
+        parts,
+        sha256: Some(req.sha256.to_string()),
+        size_bytes: Some(req.size_bytes),
+    };
+    let mut backoff = opts.initial_chunk_backoff;
+
+    for attempt in 0..=opts.max_complete_retries {
+        let mut r = http
+            .post(&complete_url)
+            .timeout(Duration::from_secs(300))
+            .json(&payload);
+        if let Some(tok) = req.token.filter(|t| !t.is_empty()) {
+            r = r.bearer_auth(tok);
+        }
+
+        match r.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    return resp.json::<UploadCompleteResponse>().await.map_err(|e| {
+                        ChunkedUploadError::Retryable {
+                            status: Some(status.as_u16()),
+                            message: format!("failed to parse direct-r2/complete response: {e}"),
+                        }
+                    });
+                }
+                let body = resp.text().await.unwrap_or_default();
+                let st_u16 = status.as_u16();
+                if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
+                    return Err(ChunkedUploadError::Retryable {
+                        status: Some(st_u16),
+                        message: format!("direct-r2/complete HTTP {status}: {body}"),
+                    });
+                }
+                if is_non_retryable_status(status) {
+                    return Err(ChunkedUploadError::Fatal {
+                        status: Some(st_u16),
+                        message: format!("direct-r2/complete HTTP {status}: {body}"),
+                    });
+                }
+                if attempt >= opts.max_complete_retries {
+                    return Err(ChunkedUploadError::Retryable {
+                        status: Some(st_u16),
+                        message: format!("direct-r2/complete HTTP {status}: {body}"),
+                    });
+                }
+                warn!(
+                    key = clean_key,
+                    attempt = attempt + 1,
+                    status = st_u16,
+                    "direct-r2/complete failed transiently; retrying"
+                );
+            }
+            Err(e) => {
+                if attempt >= opts.max_complete_retries {
+                    return Err(ChunkedUploadError::Retryable {
+                        status: None,
+                        message: format!("direct-r2/complete network error: {e}"),
+                    });
+                }
+                warn!(
+                    key = clean_key,
+                    attempt = attempt + 1,
+                    error = %e,
+                    "direct-r2/complete network error; retrying"
+                );
+            }
+        }
+
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(30));
+    }
+
+    Err(ChunkedUploadError::Retryable {
+        status: None,
+        message: "direct-r2/complete retries exhausted".to_string(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_parts_direct_r2(
+    http: &Client,
+    clean_base: &str,
+    clean_key: &str,
+    upload_id: &str,
+    r2_upload_id: &str,
+    parts: Vec<DirectR2PartUrl>,
+    req: &ChunkedUploadRequest<'_>,
+    opts: &ChunkedUploadOptions,
+) -> Result<UploadCompleteResponse, ChunkedUploadError> {
+    let total_parts = parts.len();
+    let max_in_flight = opts.max_in_flight_chunks.max(1);
+    debug!(
+        key = clean_key,
+        upload_id,
+        r2_upload_id,
+        parts = total_parts,
+        max_in_flight,
+        "uploading artifact directly to presigned R2 multipart URLs"
+    );
+
+    let ctx = DirectR2PartContext {
+        http: http.clone(),
+        file_path: req.file_path.to_path_buf(),
+        clean_key: clean_key.to_string(),
+        size_bytes: req.size_bytes,
+        max_chunk_retries: opts.max_chunk_retries,
+        initial_chunk_backoff: opts.initial_chunk_backoff,
+        test_chunk_delay: opts.test_chunk_delay,
+    };
+
+    let sem = Arc::new(Semaphore::new(max_in_flight));
+    let mut join_set: JoinSet<Result<DirectR2CompletedPart, ChunkedUploadError>> = JoinSet::new();
+    let mut parts_iter = parts.into_iter().peekable();
+    let mut completed = Vec::with_capacity(total_parts);
+    let mut first_error: Option<ChunkedUploadError> = None;
+
+    while (parts_iter.peek().is_some() && first_error.is_none()) || !join_set.is_empty() {
+        while first_error.is_none() && join_set.len() < max_in_flight {
+            let Some(part) = parts_iter.next() else {
+                break;
+            };
+            let permit =
+                sem.clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| ChunkedUploadError::Retryable {
+                        status: None,
+                        message: "direct-r2 upload semaphore closed".to_string(),
+                    })?;
+            let task_ctx = ctx.clone();
+            join_set.spawn(async move {
+                let _permit = permit;
+                upload_single_r2_part_with_retries(&task_ctx, part).await
+            });
+        }
+
+        if let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok(Ok(part_done)) => completed.push(part_done),
+                Ok(Err(err)) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                        join_set.abort_all();
+                    }
+                }
+                Err(join_err) => {
+                    if !join_err.is_cancelled() && first_error.is_none() {
+                        first_error = Some(ChunkedUploadError::Retryable {
+                            status: None,
+                            message: format!("direct-r2 part task failed: {join_err}"),
+                        });
+                        join_set.abort_all();
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+
+    completed.sort_by_key(|p| p.part_number);
+    let resp =
+        send_direct_r2_complete(http, clean_base, clean_key, upload_id, completed, req, opts)
+            .await?;
+    info!(
+        key = clean_key,
+        upload_id,
+        r2_upload_id,
+        parts = total_parts,
+        size_bytes = req.size_bytes,
+        mode = "direct_r2",
+        "completed direct-to-R2 presigned multipart upload"
+    );
+    Ok(resp)
+}
+
+/// Upload a local file using hybrid direct-to-R2 presigned multipart when `size_bytes >=
+/// opts.direct_r2_min_bytes` (default 8 MiB) and the server returns `mode == "direct_r2"`,
+/// seamlessly falling back to adaptive pipelined HTTP chunks (`512 KiB` first chunk -> `8 MiB`
+/// steady-state, `max_in_flight_chunks`, default 3) followed by `POST /v1/upload-complete/{key}`
+/// when `mode == "relay_chunked"` or the server does not implement `/v1/direct-r2/init`.
+///
+/// Returns both the [`UploadCompleteResponse`] and the [`UploadMode`] (`direct_r2` or
+/// `relay_chunked`) for caller telemetry.
+pub async fn upload_file_with_mode(
+    http: &Client,
+    req: &ChunkedUploadRequest<'_>,
+    opts: &ChunkedUploadOptions,
+) -> Result<UploadOutcome, ChunkedUploadError> {
     let clean_base = req.base_url.trim_end_matches('/');
     let clean_key = req.key.trim_start_matches('/');
 
+    // 0. Hybrid Direct-to-R2 fast path for artifacts `>= direct_r2_min_bytes` (default 8 MiB).
+    let mut fallback_upload_id = req
+        .existing_upload_id
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+
+    if opts.direct_r2_min_bytes > 0 && req.size_bytes >= opts.direct_r2_min_bytes {
+        // Verify local file is readable before creating a multipart upload in R2.
+        File::open(req.file_path)
+            .await
+            .map_err(|e| ChunkedUploadError::Fatal {
+                status: None,
+                message: format!("cannot open artifact file {}: {e}", req.file_path.display()),
+            })?;
+
+        match try_init_direct_r2(http, clean_base, clean_key, req, opts).await? {
+            DirectR2InitOutcome::DirectR2 {
+                upload_id,
+                r2_upload_id,
+                parts,
+            } => {
+                let response = upload_parts_direct_r2(
+                    http,
+                    clean_base,
+                    clean_key,
+                    &upload_id,
+                    &r2_upload_id,
+                    parts,
+                    req,
+                    opts,
+                )
+                .await?;
+                return Ok(UploadOutcome {
+                    response,
+                    mode: UploadMode::DirectR2,
+                });
+            }
+            DirectR2InitOutcome::AlreadyReady(response) => {
+                return Ok(UploadOutcome {
+                    response,
+                    mode: UploadMode::DirectR2,
+                });
+            }
+            DirectR2InitOutcome::FallbackRelay { upload_id } => {
+                if let Some(uid) = upload_id.filter(|s| !s.trim().is_empty()) {
+                    fallback_upload_id = Some(uid);
+                }
+            }
+        }
+    }
+
     // 1. Register if `existing_upload_id` is absent.
-    let (upload_id, already_ready) = match req.existing_upload_id.filter(|s| !s.trim().is_empty()) {
-        Some(uid) => (uid.to_string(), false),
+    let (upload_id, already_ready) = match fallback_upload_id {
+        Some(uid) => (uid, false),
         None => {
             let reg_url = format!("{clean_base}/v1/artifacts/register");
             let reg_body = RegisterRequest {
@@ -514,7 +1083,10 @@ pub async fn upload_file_chunked(
                     if let Ok(done) =
                         send_complete_request(http, clean_base, clean_key, None, req, opts).await
                     {
-                        return Ok(done);
+                        return Ok(UploadOutcome {
+                            response: done,
+                            mode: UploadMode::RelayChunked,
+                        });
                     }
                     return Err(ChunkedUploadError::Retryable {
                         status: Some(st_u16),
@@ -682,7 +1254,28 @@ pub async fn upload_file_chunked(
     }
 
     // 3. Finalize chunked upload (`POST /v1/upload-complete/{key}`, idempotent on `Ready`).
-    send_complete_request(http, clean_base, clean_key, Some(&upload_id), req, opts).await
+    let response =
+        send_complete_request(http, clean_base, clean_key, Some(&upload_id), req, opts).await?;
+    Ok(UploadOutcome {
+        response,
+        mode: UploadMode::RelayChunked,
+    })
+}
+
+/// Upload a local file using hybrid direct-to-R2 presigned multipart or adaptive pipelined
+/// HTTP chunks (`512 KiB` first chunk -> `8 MiB` steady-state, `max_in_flight_chunks`, default 3)
+/// followed by completion, returning the [`UploadCompleteResponse`].
+///
+/// Use [`upload_file_with_mode`] if you also need the [`UploadMode`] telemetry (`direct_r2` vs
+/// `relay_chunked`).
+pub async fn upload_file_chunked(
+    http: &Client,
+    req: &ChunkedUploadRequest<'_>,
+    opts: &ChunkedUploadOptions,
+) -> Result<UploadCompleteResponse, ChunkedUploadError> {
+    upload_file_with_mode(http, req, opts)
+        .await
+        .map(|o| o.response)
 }
 
 #[cfg(test)]

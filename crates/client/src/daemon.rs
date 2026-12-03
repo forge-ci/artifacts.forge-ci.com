@@ -334,17 +334,13 @@ struct PersistedCacheIndex {
 }
 
 fn is_safe_cache_filename(name: &str) -> bool {
-    if name.is_empty()
+    !(name.is_empty()
         || name == "."
         || name == ".."
         || name == CACHE_INDEX_FILENAME
         || name.contains('/')
         || name.contains('\\')
-        || name.contains('\0')
-    {
-        return false;
-    }
-    true
+        || name.contains('\0'))
 }
 
 #[derive(Default)]

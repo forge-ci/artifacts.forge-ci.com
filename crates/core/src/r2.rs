@@ -21,6 +21,9 @@ type HmacSha256 = Hmac<Sha256>;
 /// S3 multipart upload threshold & part size (8 MiB — >= S3's 5 MiB minimum part size).
 pub const MULTIPART_PART_SIZE: usize = 8 * 1024 * 1024;
 
+/// Safety cap on S3 `ListMultipartUploads` pagination pages per sweep.
+const MAX_LIST_MULTIPART_PAGES: usize = 100;
+
 /// AWS SigV4 unreserved characters: A-Z a-z 0-9 - _ . ~
 const AWS_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -375,6 +378,65 @@ impl R2ObjectStore {
         query.push(("X-Amz-Signature".into(), signature));
         Ok(self.build_url(&canonical_uri, &query))
     }
+
+    async fn list_multipart_uploads_with_max_pages(
+        &self,
+        max_pages: usize,
+    ) -> Result<Vec<MultipartUploadInfo>, StoreError> {
+        let uri = self.canonical_uri(None);
+        let mut all = Vec::new();
+        let mut key_marker: Option<String> = None;
+        let mut upload_id_marker: Option<String> = None;
+        let page_limit = max_pages.max(1);
+
+        for page_idx in 0..page_limit {
+            let mut query = vec![("uploads".into(), "".into())];
+            if let Some(ref km) = key_marker {
+                query.push(("key-marker".into(), km.clone()));
+            }
+            if let Some(ref um) = upload_id_marker {
+                query.push(("upload-id-marker".into(), um.clone()));
+            }
+            let resp = self
+                .send_signed(reqwest::Method::GET, &uri, &query, &[], Vec::new())
+                .await?;
+            let status = resp.status().as_u16();
+            let body = resp
+                .text()
+                .await
+                .map_err(|e| StoreError::Http(e.to_string()))?;
+            if !(200..300).contains(&status) {
+                return Err(StoreError::S3Status { status, body });
+            }
+            let mut page = parse_list_multipart_uploads(&body)?;
+            all.append(&mut page.uploads);
+            match (page.next_key_marker, page.next_upload_id_marker) {
+                (Some(next_km), next_um) => {
+                    if key_marker.as_deref() == Some(next_km.as_str())
+                        && upload_id_marker == next_um
+                    {
+                        warn!(
+                            key_marker = %next_km,
+                            "ListMultipartUploads pagination markers did not advance; stopping"
+                        );
+                        break;
+                    }
+                    if page_idx + 1 == page_limit {
+                        warn!(
+                            max_pages = page_limit,
+                            uploads = all.len(),
+                            "ListMultipartUploads reached safety page cap; truncating sweep"
+                        );
+                        break;
+                    }
+                    key_marker = Some(next_km);
+                    upload_id_marker = next_um;
+                }
+                (None, _) => break,
+            }
+        }
+        Ok(all)
+    }
 }
 
 #[async_trait]
@@ -624,20 +686,8 @@ impl ObjectStore for R2ObjectStore {
     }
 
     async fn list_multipart_uploads(&self) -> Result<Vec<MultipartUploadInfo>, StoreError> {
-        let uri = self.canonical_uri(None);
-        let query = vec![("uploads".into(), "".into())];
-        let resp = self
-            .send_signed(reqwest::Method::GET, &uri, &query, &[], Vec::new())
-            .await?;
-        let status = resp.status().as_u16();
-        let body = resp
-            .text()
+        self.list_multipart_uploads_with_max_pages(MAX_LIST_MULTIPART_PAGES)
             .await
-            .map_err(|e| StoreError::Http(e.to_string()))?;
-        if !(200..300).contains(&status) {
-            return Err(StoreError::S3Status { status, body });
-        }
-        parse_list_multipart_uploads(&body)
     }
 
     async fn abort_multipart_upload(&self, key: &str, upload_id: &str) -> Result<(), StoreError> {
@@ -827,7 +877,14 @@ fn parse_list_objects_v2(xml: &str) -> Result<(Vec<ObjectListItem>, Option<Strin
     Ok((items, next_token))
 }
 
-fn parse_list_multipart_uploads(xml: &str) -> Result<Vec<MultipartUploadInfo>, StoreError> {
+#[derive(Debug, Clone)]
+struct ListMultipartUploadsPage {
+    uploads: Vec<MultipartUploadInfo>,
+    next_key_marker: Option<String>,
+    next_upload_id_marker: Option<String>,
+}
+
+fn parse_list_multipart_uploads(xml: &str) -> Result<ListMultipartUploadsPage, StoreError> {
     let mut reader = Reader::from_str(xml);
     let mut buf = Vec::new();
     let mut uploads = Vec::new();
@@ -836,6 +893,9 @@ fn parse_list_multipart_uploads(xml: &str) -> Result<Vec<MultipartUploadInfo>, S
     let mut cur_key = String::new();
     let mut cur_id = String::new();
     let mut cur_init: Option<DateTime<Utc>> = None;
+    let mut is_truncated = false;
+    let mut next_key_marker = String::new();
+    let mut next_upload_id_marker = String::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -865,6 +925,13 @@ fn parse_list_multipart_uploads(xml: &str) -> Result<Vec<MultipartUploadInfo>, S
                         }
                         _ => {}
                     }
+                } else {
+                    match cur_tag.as_str() {
+                        "IsTruncated" => is_truncated = text.trim().eq_ignore_ascii_case("true"),
+                        "NextKeyMarker" => next_key_marker.push_str(&text),
+                        "NextUploadIdMarker" => next_upload_id_marker.push_str(&text),
+                        _ => {}
+                    }
                 }
             }
             Ok(Event::End(e)) => {
@@ -887,7 +954,27 @@ fn parse_list_multipart_uploads(xml: &str) -> Result<Vec<MultipartUploadInfo>, S
         }
         buf.clear();
     }
-    Ok(uploads)
+
+    let next_km = next_key_marker.trim().to_string();
+    let next_um = next_upload_id_marker.trim().to_string();
+    let (next_key_marker, next_upload_id_marker) = if is_truncated && !next_km.is_empty() {
+        (
+            Some(next_km),
+            if next_um.is_empty() {
+                None
+            } else {
+                Some(next_um)
+            },
+        )
+    } else {
+        (None, None)
+    };
+
+    Ok(ListMultipartUploadsPage {
+        uploads,
+        next_key_marker,
+        next_upload_id_marker,
+    })
 }
 
 #[cfg(test)]
@@ -947,14 +1034,120 @@ mod tests {
         assert_eq!(items[0].size_bytes, 4096);
 
         let mp_xml = r#"<ListMultipartUploadsResult>
+          <IsTruncated>false</IsTruncated>
           <Upload>
             <Key>soldr/2/orphan.tar</Key>
             <UploadId>up-999</UploadId>
             <Initiated>2026-12-01T01:00:00.000Z</Initiated>
           </Upload>
         </ListMultipartUploadsResult>"#;
-        let uploads = parse_list_multipart_uploads(mp_xml).unwrap();
-        assert_eq!(uploads.len(), 1);
-        assert_eq!(uploads[0].upload_id, "up-999");
+        let page = parse_list_multipart_uploads(mp_xml).unwrap();
+        assert_eq!(page.uploads.len(), 1);
+        assert_eq!(page.uploads[0].upload_id, "up-999");
+        assert!(page.next_key_marker.is_none());
+        assert!(page.next_upload_id_marker.is_none());
+
+        let mp_trunc = r#"<ListMultipartUploadsResult>
+          <IsTruncated>true</IsTruncated>
+          <NextKeyMarker>soldr/2/k1.tar</NextKeyMarker>
+          <NextUploadIdMarker>up-101</NextUploadIdMarker>
+          <Upload>
+            <Key>soldr/2/k1.tar</Key>
+            <UploadId>up-101</UploadId>
+            <Initiated>2026-12-01T01:00:00.000Z</Initiated>
+          </Upload>
+        </ListMultipartUploadsResult>"#;
+        let trunc_page = parse_list_multipart_uploads(mp_trunc).unwrap();
+        assert_eq!(trunc_page.uploads.len(), 1);
+        assert_eq!(
+            trunc_page.next_key_marker.as_deref(),
+            Some("soldr/2/k1.tar")
+        );
+        assert_eq!(trunc_page.next_upload_id_marker.as_deref(), Some("up-101"));
+    }
+
+    #[tokio::test]
+    async fn list_multipart_uploads_paginates_and_respects_page_cap() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_count_srv = req_count.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let count = req_count_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    count.fetch_add(1, Ordering::SeqCst);
+
+                    let body = if first_line.contains("key-marker=k2")
+                        && first_line.contains("upload-id-marker=u2")
+                    {
+                        r#"<ListMultipartUploadsResult>
+                          <IsTruncated>false</IsTruncated>
+                          <Upload><Key>k3</Key><UploadId>u3</UploadId><Initiated>2026-12-01T03:00:00.000Z</Initiated></Upload>
+                        </ListMultipartUploadsResult>"#
+                    } else if first_line.contains("key-marker=k1")
+                        && first_line.contains("upload-id-marker=u1")
+                    {
+                        r#"<ListMultipartUploadsResult>
+                          <IsTruncated>true</IsTruncated>
+                          <NextKeyMarker>k2</NextKeyMarker>
+                          <NextUploadIdMarker>u2</NextUploadIdMarker>
+                          <Upload><Key>k2</Key><UploadId>u2</UploadId><Initiated>2026-12-01T02:00:00.000Z</Initiated></Upload>
+                        </ListMultipartUploadsResult>"#
+                    } else {
+                        r#"<ListMultipartUploadsResult>
+                          <IsTruncated>true</IsTruncated>
+                          <NextKeyMarker>k1</NextKeyMarker>
+                          <NextUploadIdMarker>u1</NextUploadIdMarker>
+                          <Upload><Key>k1</Key><UploadId>u1</UploadId><Initiated>2026-12-01T01:00:00.000Z</Initiated></Upload>
+                        </ListMultipartUploadsResult>"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let store = R2ObjectStore::new(R2Config {
+            endpoint: format!("http://{addr}"),
+            bucket: "test-bucket".into(),
+            access_key_id: "AKIA".into(),
+            secret_access_key: "SECRET".into(),
+            region: "auto".into(),
+        })
+        .unwrap();
+
+        // Full pagination collects all 3 pages.
+        let uploads = store.list_multipart_uploads().await.unwrap();
+        let keys: Vec<&str> = uploads.iter().map(|u| u.key.as_str()).collect();
+        assert_eq!(keys, vec!["k1", "k2", "k3"]);
+        assert_eq!(req_count.load(Ordering::SeqCst), 3);
+
+        // Safety page cap bounds requests to max_pages (2 -> stops after page 2).
+        req_count.store(0, Ordering::SeqCst);
+        let capped = store
+            .list_multipart_uploads_with_max_pages(2)
+            .await
+            .unwrap();
+        let capped_keys: Vec<&str> = capped.iter().map(|u| u.key.as_str()).collect();
+        assert_eq!(capped_keys, vec!["k1", "k2"]);
+        assert_eq!(req_count.load(Ordering::SeqCst), 2);
     }
 }

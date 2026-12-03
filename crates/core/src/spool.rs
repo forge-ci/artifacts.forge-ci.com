@@ -32,6 +32,12 @@ use crate::telemetry::{ServiceStats, DEFAULT_RSS_WARN_BYTES};
 /// Size of disk read chunks streamed to HTTP downloaders (64 KiB).
 pub const STREAM_CHUNK_SIZE: usize = 64 * 1024;
 
+/// Maximum consecutive zero-byte reads in `SpoolByteStream` when `offset < written_bytes`
+/// before failing cleanly with `UnexpectedEof` (prevents infinite spin on truncated spool files).
+const MAX_ZERO_READ_RETRIES: u32 = 32;
+/// Backoff delay after initial fast yields when waiting on zero-byte spool reads.
+const ZERO_READ_RETRY_DELAY: Duration = Duration::from_millis(5);
+
 /// Chunk size used when reading newly contiguous spool bytes for gap-closing SHA-256 hashing.
 const HASH_READ_CHUNK_SIZE: usize = 256 * 1024;
 
@@ -385,6 +391,9 @@ pub struct ArtifactEntry {
     pub progress_tx: watch::Sender<UploadProgress>,
     pub active_stream_leases: AtomicUsize,
     pub spool_unlinked: AtomicBool,
+    /// Exact spool bytes added to `metrics.spool_bytes_live` for this entry so `maybe_unlink_spool`
+    /// subtracts the exact tracked total without logical-vs-physical drift on sparse spools.
+    pub spool_bytes_tracked: AtomicU64,
     pub store: Arc<dyn ObjectStore>,
     pub metrics: Arc<ArtifactMetrics>,
     pub stats: Arc<ServiceStats>,
@@ -397,6 +406,15 @@ impl ArtifactEntry {
 
     pub fn active_leases(&self) -> usize {
         self.active_stream_leases.load(Ordering::Acquire)
+    }
+
+    /// Record `n` newly written spool bytes for this entry and increment global `spool_bytes_live`.
+    /// Call while holding `self.state` (with `phase != Failed`) so `maybe_unlink_spool` cannot race.
+    pub fn record_spool_bytes(&self, n: u64) {
+        if n > 0 {
+            self.spool_bytes_tracked.fetch_add(n, Ordering::Relaxed);
+            self.metrics.add_spool_bytes(n);
+        }
     }
 
     /// Try to unlink the local spool file if and only if:
@@ -423,23 +441,16 @@ impl ArtifactEntry {
         if should_unlink && !self.spool_unlinked.swap(true, Ordering::AcqRel) {
             let path = self.spool_path.clone();
             let metrics = self.metrics.clone();
+            let tracked_bytes = self.spool_bytes_tracked.swap(0, Ordering::AcqRel);
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
-                    if let Ok(meta) = tokio::fs::metadata(&path).await {
-                        let _ = tokio::fs::remove_file(&path).await;
-                        metrics.sub_spool_bytes(meta.len());
-                    } else {
-                        let _ = tokio::fs::remove_file(&path).await;
-                    }
+                    let _ = tokio::fs::remove_file(&path).await;
+                    metrics.sub_spool_bytes(tracked_bytes);
                     metrics.spools_unlinked.fetch_add(1, Ordering::Relaxed);
                 });
             } else {
-                if let Ok(meta) = std::fs::metadata(&path) {
-                    let _ = std::fs::remove_file(&path);
-                    metrics.sub_spool_bytes(meta.len());
-                } else {
-                    let _ = std::fs::remove_file(&path);
-                }
+                let _ = std::fs::remove_file(&path);
+                metrics.sub_spool_bytes(tracked_bytes);
                 metrics.spools_unlinked.fetch_add(1, Ordering::Relaxed);
             }
             return true;
@@ -883,6 +894,7 @@ impl ArtifactRegistry {
             progress_tx,
             active_stream_leases: AtomicUsize::new(0),
             spool_unlinked: AtomicBool::new(false),
+            spool_bytes_tracked: AtomicU64::new(0),
             store: self.store.clone(),
             metrics: self.metrics.clone(),
             stats: self.stats.clone(),
@@ -1074,6 +1086,7 @@ impl ArtifactRegistry {
             progress_tx,
             active_stream_leases: AtomicUsize::new(0),
             spool_unlinked: AtomicBool::new(false),
+            spool_bytes_tracked: AtomicU64::new(0),
             store: self.store.clone(),
             metrics: self.metrics.clone(),
             stats: self.stats.clone(),
@@ -1119,10 +1132,6 @@ impl ArtifactRegistry {
             SpoolError::Io(e)
         })?;
         hasher.update(chunk);
-        self.metrics.add_spool_bytes(chunk.len() as u64);
-        self.stats
-            .bytes_uploaded_total
-            .fetch_add(chunk.len() as u64, Ordering::Relaxed);
 
         let new_written = {
             let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1131,6 +1140,10 @@ impl ArtifactRegistry {
                     st.error.clone().unwrap_or_else(|| "upload failed".into()),
                 ));
             }
+            entry.record_spool_bytes(chunk.len() as u64);
+            self.stats
+                .bytes_uploaded_total
+                .fetch_add(chunk.len() as u64, Ordering::Relaxed);
             st.written_bytes += chunk.len() as u64;
             st.last_activity = Instant::now();
             let prog = UploadProgress {
@@ -2012,12 +2025,6 @@ impl ArtifactRegistry {
         for &(sub_start, sub_end) in &uncovered {
             frame_newly_covered += writer.intervals.insert(sub_start, sub_end);
         }
-        if frame_newly_covered > 0 {
-            self.metrics.add_spool_bytes(frame_newly_covered);
-            self.stats
-                .bytes_uploaded_total
-                .fetch_add(frame_newly_covered, Ordering::Relaxed);
-        }
 
         let new_contiguous = writer.intervals.contiguous_bytes();
         if writer.hashed_bytes < new_contiguous {
@@ -2081,6 +2088,12 @@ impl ArtifactRegistry {
                 return Err(SpoolError::UploadFailed(
                     st.error.clone().unwrap_or_else(|| "upload failed".into()),
                 ));
+            }
+            if frame_newly_covered > 0 {
+                entry.record_spool_bytes(frame_newly_covered);
+                self.stats
+                    .bytes_uploaded_total
+                    .fetch_add(frame_newly_covered, Ordering::Relaxed);
             }
             st.written_bytes = new_contiguous;
             st.last_activity = Instant::now();
@@ -2778,6 +2791,7 @@ impl ArtifactRegistry {
             progress_tx,
             active_stream_leases: AtomicUsize::new(0),
             spool_unlinked: AtomicBool::new(true),
+            spool_bytes_tracked: AtomicU64::new(0),
             store: self.store.clone(),
             metrics: self.metrics.clone(),
             stats: self.stats.clone(),
@@ -3133,6 +3147,7 @@ impl ArtifactRegistry {
                 progress_tx,
                 active_stream_leases: AtomicUsize::new(0),
                 spool_unlinked: AtomicBool::new(true),
+                spool_bytes_tracked: AtomicU64::new(0),
                 store: self.store.clone(),
                 metrics: self.metrics.clone(),
                 stats: self.stats.clone(),
@@ -3461,6 +3476,7 @@ impl SpoolByteStream {
                 end_inclusive: range.and_then(|r| r.end_inclusive),
                 stall_timeout: reader_stall_timeout,
                 seek_needed: range.map(|r| r.start > 0).unwrap_or(false),
+                consecutive_zero_reads: 0,
             },
             |mut st| async move {
                 let entry = st.guard.entry().clone();
@@ -3507,10 +3523,25 @@ impl SpoolByteStream {
                         let mut buf = vec![0u8; to_read];
                         let n = file.read(&mut buf).await?;
                         if n == 0 {
-                            // Writer updated counter right before OS visibility? Yield briefly.
-                            tokio::task::yield_now().await;
+                            st.consecutive_zero_reads += 1;
+                            if st.consecutive_zero_reads > MAX_ZERO_READ_RETRIES {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    format!(
+                                        "spool file unexpectedly truncated at offset {} (expected >= {} bytes)",
+                                        st.offset, progress.written_bytes
+                                    ),
+                                ));
+                            }
+                            // Writer updated counter right before OS visibility? Back off briefly.
+                            if st.consecutive_zero_reads <= 4 {
+                                tokio::task::yield_now().await;
+                            } else {
+                                tokio::time::sleep(ZERO_READ_RETRY_DELAY).await;
+                            }
                             continue;
                         }
+                        st.consecutive_zero_reads = 0;
                         buf.truncate(n);
                         st.offset += n as u64;
                         entry
@@ -3573,6 +3604,7 @@ struct StreamState {
     end_inclusive: Option<u64>,
     stall_timeout: Duration,
     seek_needed: bool,
+    consecutive_zero_reads: u32,
 }
 
 impl Stream for SpoolByteStream {
@@ -3622,5 +3654,169 @@ mod tests {
         assert_eq!(set.contiguous_bytes(), 300);
         assert_eq!(set.max_end(), 300);
         assert!(!set.has_gaps());
+    }
+
+    #[tokio::test]
+    async fn spool_byte_stream_fails_cleanly_on_externally_truncated_spool_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = crate::memory_store::make_memory_store("https://r2.test.local/bucket");
+        let reg = ArtifactRegistry::new(
+            RegistryConfig {
+                spool_dir: tmp.path().join("spool"),
+                ..Default::default()
+            },
+            store,
+        )
+        .await
+        .unwrap();
+
+        let (entry, mut file, mut guard) = reg
+            .begin_upload(
+                "soldr/14/truncated.bin",
+                None,
+                Some(65_536),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let mut hasher = Sha256::new();
+        reg.append_chunk(&entry, &mut file, &mut hasher, &vec![0xABu8; 65_536])
+            .await
+            .unwrap();
+
+        // Attach a live reader while entry is Uploading with written_bytes = 65_536.
+        let outcome = reg
+            .resolve_download("soldr/14/truncated.bin", None)
+            .await
+            .unwrap();
+        let lease_guard = match outcome {
+            ResolveOutcome::StreamSpool { guard, .. } => guard,
+            ResolveOutcome::RedirectR2 { .. } => panic!("expected live stream spool"),
+        };
+
+        // Externally truncate the spool file to 16 KiB so reads beyond 16 KiB hit unexpected EOF.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&entry.spool_path)
+            .unwrap()
+            .set_len(16 * 1024)
+            .unwrap();
+
+        let mut stream = SpoolByteStream::new(lease_guard, None, Duration::from_secs(5));
+        let mut received = 0usize;
+        let err = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(chunk) => received += chunk.len(),
+                    Err(e) => return Some(e),
+                }
+            }
+            None
+        })
+        .await
+        .expect("SpoolByteStream must not spin forever on truncated spool file")
+        .expect("expected UnexpectedEof error from truncated spool file");
+
+        assert_eq!(received, 16 * 1024);
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        drop(stream);
+        guard.disarm();
+        drop(file);
+        entry.mark_failed_and_abort("test cleanup").await;
+    }
+
+    #[tokio::test]
+    async fn spool_bytes_live_exact_accounting_across_sparse_failed_and_concurrent_uploads() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = crate::memory_store::make_memory_store("https://r2.test.local/bucket");
+        let reg = ArtifactRegistry::new(
+            RegistryConfig {
+                spool_dir: tmp.path().join("spool"),
+                ..Default::default()
+            },
+            store,
+        )
+        .await
+        .unwrap();
+
+        // Upload A (sparse out-of-order): writes 16 KiB at offset 256 KiB -> physical file is
+        // 272 KiB, while logical tracked bytes added to `spool_bytes_live` is 16 KiB.
+        let entry_a = reg
+            .register("soldr/14/sparse-a.tar", Some(300 * 1024), None, None, None)
+            .await
+            .unwrap();
+        let uid_a = entry_a.state.lock().unwrap().upload_id.clone();
+        reg.upload_chunk(
+            ChunkUploadParams {
+                raw_key: "soldr/14/sparse-a.tar",
+                upload_id: Some(&uid_a),
+                offset: 256 * 1024,
+                expected_size: Some(300 * 1024),
+                expected_sha256: None,
+                ttl_secs: None,
+                content_type: None,
+            },
+            &vec![0x11u8; 16 * 1024],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(&entry_a.spool_path).unwrap().len(),
+            272 * 1024
+        );
+
+        // Upload B (concurrent active upload): writes 64 KiB at offset 0.
+        let entry_b = reg
+            .register("soldr/14/live-b.tar", Some(64 * 1024), None, None, None)
+            .await
+            .unwrap();
+        let uid_b = entry_b.state.lock().unwrap().upload_id.clone();
+        reg.upload_chunk(
+            ChunkUploadParams {
+                raw_key: "soldr/14/live-b.tar",
+                upload_id: Some(&uid_b),
+                offset: 0,
+                expected_size: Some(64 * 1024),
+                expected_sha256: None,
+                ttl_secs: None,
+                content_type: None,
+            },
+            &vec![0x22u8; 64 * 1024],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(reg.metrics_snapshot().spool_bytes_live, 80 * 1024);
+
+        // Fail and unlink sparse Upload A: MUST subtract exactly 16 KiB (leaving B's 64 KiB intact!).
+        entry_a
+            .mark_failed_and_abort("simulated sparse abort")
+            .await;
+        for _ in 0..40 {
+            if reg.metrics_snapshot().spools_unlinked >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            reg.metrics_snapshot().spool_bytes_live,
+            64 * 1024,
+            "sparse failed upload unlink must subtract exact tracked bytes, not physical meta.len()"
+        );
+
+        // Complete Upload B and wait for unlink -> exact 0 spool_bytes_live!
+        reg.complete_chunked_upload("soldr/14/live-b.tar", Some(&uid_b), Some(64 * 1024), None)
+            .await
+            .unwrap();
+        for _ in 0..40 {
+            if reg.metrics_snapshot().spools_unlinked >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(reg.metrics_snapshot().spool_bytes_live, 0);
     }
 }

@@ -1,0 +1,13 @@
+# Canonical Forge CI lint-only attestation definition (GATE-010/019)
+version: 1
+
+lanes:
+  rust:
+    stage: lint
+    run: soldr
+
+gates:
+  rust/all/lint: {lane: rust}
+
+jobs:
+  ci.yml:lint: [rust/all/lint]

@@ -13,11 +13,40 @@ pub const SPOOL_DISK_HIGH_THRESHOLD_PCT: f64 = 75.0;
 /// Spool disk utilization critical threshold (percentage).
 pub const SPOOL_DISK_CRITICAL_THRESHOLD_PCT: f64 = 90.0;
 
+/// Default process RSS warning threshold (384 MiB = 75% of 512 MiB Render Starter container).
+pub const DEFAULT_RSS_WARN_BYTES: u64 = 384 * 1024 * 1024;
+
 pub fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+/// Parse resident set size (bytes) from Linux `/proc/self/statm` contents and system page size.
+pub fn parse_proc_statm_rss_bytes(statm_contents: &str, page_size: u64) -> Option<u64> {
+    if page_size == 0 {
+        return None;
+    }
+    let resident_pages: u64 = statm_contents.split_whitespace().nth(1)?.parse().ok()?;
+    Some(resident_pages.saturating_mul(page_size))
+}
+
+/// Read current process RSS in bytes from `/proc/self/statm` on Linux.
+#[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_cast)]
+pub fn read_process_rss_bytes() -> Option<u64> {
+    let contents = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page_size <= 0 {
+        return None;
+    }
+    parse_proc_statm_rss_bytes(&contents, page_size as u64)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn read_process_rss_bytes() -> Option<u64> {
+    None
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
@@ -92,6 +121,12 @@ pub struct CountersSnapshot {
     pub bytes_uploaded_total: u64,
     pub bytes_streamed_total: u64,
     pub r2_commit_errors: u64,
+    #[serde(default)]
+    pub direct_r2_uploads_completed: u64,
+    #[serde(default)]
+    pub direct_r2_bytes_uploaded: u64,
+    #[serde(default)]
+    pub direct_r2_fallbacks_to_relay: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,6 +141,8 @@ pub struct AdminSummaryResponse {
     pub spool_disk_used_bytes: u64,
     pub spool_disk_free_bytes: u64,
     pub spool_utilization_pct: f64,
+    #[serde(default)]
+    pub process_rss_bytes: Option<u64>,
     pub max_r2_bytes: u64,
     pub r2_ttl_secs: u64,
     pub counters: CountersSnapshot,
@@ -125,8 +162,12 @@ pub struct ServiceStats {
     pub bytes_uploaded_total: AtomicU64,
     pub bytes_streamed_total: AtomicU64,
     pub r2_commit_errors: AtomicU64,
+    pub direct_r2_uploads_completed: AtomicU64,
+    pub direct_r2_bytes_uploaded: AtomicU64,
+    pub direct_r2_fallbacks_to_relay: AtomicU64,
     pub last_janitor_sweep: RwLock<Option<JanitorSnapshot>>,
     pub disk_usage_override: RwLock<Option<DiskUsage>>,
+    pub process_rss_override: RwLock<Option<Option<u64>>>,
 }
 
 impl Default for ServiceStats {
@@ -147,8 +188,12 @@ impl ServiceStats {
             bytes_uploaded_total: AtomicU64::new(0),
             bytes_streamed_total: AtomicU64::new(0),
             r2_commit_errors: AtomicU64::new(0),
+            direct_r2_uploads_completed: AtomicU64::new(0),
+            direct_r2_bytes_uploaded: AtomicU64::new(0),
+            direct_r2_fallbacks_to_relay: AtomicU64::new(0),
             last_janitor_sweep: RwLock::new(None),
             disk_usage_override: RwLock::new(None),
+            process_rss_override: RwLock::new(None),
         }
     }
 
@@ -166,6 +211,9 @@ impl ServiceStats {
             bytes_uploaded_total: self.bytes_uploaded_total.load(Ordering::Relaxed),
             bytes_streamed_total: self.bytes_streamed_total.load(Ordering::Relaxed),
             r2_commit_errors: self.r2_commit_errors.load(Ordering::Relaxed),
+            direct_r2_uploads_completed: self.direct_r2_uploads_completed.load(Ordering::Relaxed),
+            direct_r2_bytes_uploaded: self.direct_r2_bytes_uploaded.load(Ordering::Relaxed),
+            direct_r2_fallbacks_to_relay: self.direct_r2_fallbacks_to_relay.load(Ordering::Relaxed),
         }
     }
 
@@ -215,13 +263,34 @@ impl ServiceStats {
             .write()
             .unwrap_or_else(|e| e.into_inner()) = usage;
     }
+
+    pub fn process_rss_bytes(&self) -> Option<u64> {
+        if let Some(over) = *self
+            .process_rss_override
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            return over;
+        }
+        read_process_rss_bytes()
+    }
+
+    /// Set a synthetic process RSS reading (primarily for deterministic SLO alert tests).
+    pub fn set_process_rss_override(&self, rss: Option<Option<u64>>) {
+        *self
+            .process_rss_override
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = rss;
+    }
 }
 
-/// Evaluate active SLO alerts from live disk capacity and latest janitor sweep telemetry.
-pub fn compute_service_alerts(
+/// Evaluate active SLO alerts from live disk capacity, process RSS, and latest janitor telemetry.
+pub fn evaluate_alerts(
     spool_utilization_pct: f64,
     max_r2_bytes: u64,
     last_janitor_sweep: Option<&JanitorSnapshot>,
+    process_rss_bytes: Option<u64>,
+    rss_warn_bytes: u64,
 ) -> Vec<ServiceAlert> {
     let mut alerts = Vec::new();
 
@@ -264,7 +333,36 @@ pub fn compute_service_alerts(
         }
     }
 
+    if rss_warn_bytes > 0 {
+        if let Some(rss) = process_rss_bytes {
+            if rss > rss_warn_bytes {
+                alerts.push(ServiceAlert {
+                    code: "process_rss_high".into(),
+                    severity: "warning".into(),
+                    message: format!(
+                        "process RSS ({rss} bytes) exceeds warning threshold ({rss_warn_bytes} bytes)"
+                    ),
+                });
+            }
+        }
+    }
+
     alerts
+}
+
+/// Evaluate active SLO alerts from live disk capacity and latest janitor sweep telemetry.
+pub fn compute_service_alerts(
+    spool_utilization_pct: f64,
+    max_r2_bytes: u64,
+    last_janitor_sweep: Option<&JanitorSnapshot>,
+) -> Vec<ServiceAlert> {
+    evaluate_alerts(
+        spool_utilization_pct,
+        max_r2_bytes,
+        last_janitor_sweep,
+        None,
+        DEFAULT_RSS_WARN_BYTES,
+    )
 }
 
 #[cfg(test)]
@@ -337,5 +435,41 @@ mod tests {
         assert_eq!(snap.report.spools_unlinked, 2);
         assert_eq!(snap.report.r2_objects_scanned, 12);
         assert_eq!(snap.report.r2_bytes_after, 4000);
+    }
+
+    #[test]
+    fn statm_parser_and_rss_alert_evaluation() {
+        assert_eq!(
+            parse_proc_statm_rss_bytes("12345 1024 512 10 0 800 0\n", 4096),
+            Some(1024 * 4096)
+        );
+        assert_eq!(parse_proc_statm_rss_bytes("only_one_field", 4096), None);
+        assert_eq!(parse_proc_statm_rss_bytes("100 200", 0), None);
+
+        #[cfg(target_os = "linux")]
+        {
+            let rss = read_process_rss_bytes().expect("Linux /proc/self/statm readable");
+            assert!(rss > 0);
+        }
+
+        let alerts = evaluate_alerts(
+            10.0,
+            10_000,
+            None,
+            Some(DEFAULT_RSS_WARN_BYTES + 1),
+            DEFAULT_RSS_WARN_BYTES,
+        );
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].code, "process_rss_high");
+        assert_eq!(alerts[0].severity, "warning");
+
+        let no_alerts = evaluate_alerts(
+            10.0,
+            10_000,
+            None,
+            Some(DEFAULT_RSS_WARN_BYTES),
+            DEFAULT_RSS_WARN_BYTES,
+        );
+        assert!(no_alerts.is_empty());
     }
 }

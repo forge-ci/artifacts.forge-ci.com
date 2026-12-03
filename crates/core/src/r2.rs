@@ -256,7 +256,14 @@ impl R2ObjectStore {
         body: impl Into<Bytes>,
     ) -> Result<reqwest::Response, StoreError> {
         let body: Bytes = body.into();
-        let payload_hash = sha256_hex(&body);
+        let payload_hash = if body.len() >= 256 * 1024 {
+            let body_for_hash = body.clone();
+            tokio::task::spawn_blocking(move || sha256_hex(&body_for_hash))
+                .await
+                .map_err(|e| StoreError::Http(format!("payload hash task failed: {e}")))?
+        } else {
+            sha256_hex(&body)
+        };
         let url = self.build_url(canonical_uri, query);
         let signed = self.sign_headers(
             method.as_str(),
@@ -293,14 +300,15 @@ impl R2ObjectStore {
             let mut file = File::open(file_path).await?;
             let mut parts = Vec::new();
             let mut part_num = 1u32;
-            let mut buf = vec![0u8; MULTIPART_PART_SIZE];
             loop {
+                let mut buf = vec![0u8; MULTIPART_PART_SIZE];
                 let n = read_full_chunk(&mut file, &mut buf).await?;
                 if n == 0 {
                     break;
                 }
+                buf.truncate(n);
                 let etag = self
-                    .upload_part(key, &upload_id, part_num, Bytes::copy_from_slice(&buf[..n]))
+                    .upload_part(key, &upload_id, part_num, Bytes::from(buf))
                     .await?;
                 parts.push((part_num, etag));
                 part_num += 1;

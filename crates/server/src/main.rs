@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use forge_artifacts_core::{
     ArtifactRegistry, AuthConfig, JanitorConfig, ObjectStore, OidcConfig, OidcExchange, R2Config,
-    R2ObjectStore, RegistryConfig,
+    R2ObjectStore, RegistryConfig, DEFAULT_MAX_GLOBAL_R2_PARTS, DEFAULT_MAX_TERMINAL_ENTRIES,
+    DEFAULT_RSS_WARN_BYTES, DEFAULT_TERMINAL_METADATA_RETENTION_SECS,
 };
 use forge_artifacts_server::{build_router, spawn_background_janitor, AppState};
 use tracing::info;
@@ -66,7 +67,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         r2_commit_retry_backoff: Duration::from_millis(500),
         r2_part_size: env_u64("R2_MULTIPART_PART_SIZE", 8 * 1024 * 1024),
         r2_max_concurrent_parts: env_u64("R2_MAX_CONCURRENT_PARTS", 3) as usize,
+        max_global_r2_parts: env_u64("MAX_GLOBAL_R2_PARTS", DEFAULT_MAX_GLOBAL_R2_PARTS as u64)
+            .max(1) as usize,
         direct_r2_min_bytes: env_u64("DIRECT_R2_MIN_BYTES", 8 * 1024 * 1024),
+        terminal_metadata_retention: Duration::from_secs(env_u64(
+            "TERMINAL_METADATA_RETENTION_SECS",
+            DEFAULT_TERMINAL_METADATA_RETENTION_SECS,
+        )),
+        max_terminal_entries: env_u64("MAX_TERMINAL_ENTRIES", DEFAULT_MAX_TERMINAL_ENTRIES as u64)
+            as usize,
+        rss_warn_bytes: env_u64("RSS_WARN_BYTES", DEFAULT_RSS_WARN_BYTES),
     };
 
     let janitor_cfg = JanitorConfig {

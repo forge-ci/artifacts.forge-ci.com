@@ -60,6 +60,15 @@ pub fn validate_artifact_key(raw: &str) -> Result<String, ProtocolError> {
     Ok(key.to_string())
 }
 
+/// Validate and normalize an artifact key prefix (e.g. `soldr/12345` or `soldr/12345/` -> `soldr/12345/`).
+/// Rejects empty prefixes, double slashes, `.`/`..` traversal segments, and disallowed characters.
+pub fn validate_artifact_prefix(raw: &str) -> Result<String, ProtocolError> {
+    let trimmed = raw.trim_start_matches('/');
+    let without_trailing = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    let normalized = validate_artifact_key(without_trailing)?;
+    Ok(format!("{normalized}/"))
+}
+
 /// Validate a lowercase or uppercase 64-character hex SHA-256 digest and return lowercase.
 pub fn validate_sha256_hex(raw: &str) -> Result<String, ProtocolError> {
     let trimmed = raw.trim().strip_prefix("sha256:").unwrap_or(raw.trim());
@@ -96,6 +105,26 @@ pub struct RegisterRequest {
     pub ttl_secs: Option<u64>,
     #[serde(default)]
     pub content_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UploadInitRequest {
+    #[serde(default, alias = "size_bytes")]
+    pub expected_size: Option<u64>,
+    #[serde(default, alias = "sha256")]
+    pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub content_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeletePrefixResponse {
+    pub prefix: String,
+    pub deleted_r2_objects: u64,
+    pub deleted_entries: u64,
+    pub bytes_reclaimed: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -283,6 +312,27 @@ mod tests {
         assert!(validate_artifact_key("soldr/a\0b").is_err());
         assert!(validate_artifact_key("soldr/space name").is_err());
         assert!(validate_artifact_key(&"a".repeat(MAX_KEY_LEN + 1)).is_err());
+    }
+
+    #[test]
+    fn prefix_validation_normalizes_and_rejects_traversal() {
+        assert_eq!(
+            validate_artifact_prefix("soldr/12345").unwrap(),
+            "soldr/12345/"
+        );
+        assert_eq!(
+            validate_artifact_prefix("/soldr/12345/").unwrap(),
+            "soldr/12345/"
+        );
+        assert_eq!(
+            validate_artifact_prefix("forge-ci/soldr/12345/sub/").unwrap(),
+            "forge-ci/soldr/12345/sub/"
+        );
+        assert!(validate_artifact_prefix("").is_err());
+        assert!(validate_artifact_prefix("/").is_err());
+        assert!(validate_artifact_prefix("soldr/123//").is_err());
+        assert!(validate_artifact_prefix("soldr/../other/").is_err());
+        assert!(validate_artifact_prefix("soldr/./123/").is_err());
     }
 
     #[test]

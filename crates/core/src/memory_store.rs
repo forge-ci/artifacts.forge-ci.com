@@ -49,6 +49,8 @@ pub struct InMemoryObjectStore {
     pub complete_multipart_calls: AtomicUsize,
     pub delete_calls: AtomicUsize,
     pub abort_multipart_calls: AtomicUsize,
+    pub active_upload_parts: AtomicUsize,
+    pub peak_concurrent_upload_parts: AtomicUsize,
 }
 
 impl Default for InMemoryObjectStore {
@@ -74,7 +76,13 @@ impl InMemoryObjectStore {
             complete_multipart_calls: AtomicUsize::new(0),
             delete_calls: AtomicUsize::new(0),
             abort_multipart_calls: AtomicUsize::new(0),
+            active_upload_parts: AtomicUsize::new(0),
+            peak_concurrent_upload_parts: AtomicUsize::new(0),
         }
+    }
+
+    pub fn peak_concurrent_upload_parts(&self) -> usize {
+        self.peak_concurrent_upload_parts.load(Ordering::SeqCst)
     }
 
     pub fn set_put_delay(&self, delay: Duration) {
@@ -230,6 +238,16 @@ impl ObjectStore for InMemoryObjectStore {
         data: Bytes,
     ) -> Result<String, StoreError> {
         self.upload_part_calls.fetch_add(1, Ordering::SeqCst);
+        let in_flight = self.active_upload_parts.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak_concurrent_upload_parts
+            .fetch_max(in_flight, Ordering::SeqCst);
+        struct ActiveGuard<'a>(&'a AtomicUsize);
+        impl Drop for ActiveGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let _active_guard = ActiveGuard(&self.active_upload_parts);
         let delay_ms = *self.upload_part_delay_ms.lock().unwrap();
         if delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;

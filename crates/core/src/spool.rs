@@ -21,12 +21,13 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::protocol::{
-    clamp_ttl, validate_artifact_key, validate_sha256_hex, ArtifactPhase, ByteRange,
-    DirectR2CompleteRequest, DirectR2InitRequest, DirectR2InitResponse, DirectR2PartUrl,
-    UploadChunkResponse, UploadCompleteResponse, DEFAULT_TTL_SECS, MAX_TTL_SECS,
+    clamp_ttl, validate_artifact_key, validate_artifact_prefix, validate_sha256_hex, ArtifactPhase,
+    ByteRange, DeletePrefixResponse, DirectR2CompleteRequest, DirectR2InitRequest,
+    DirectR2InitResponse, DirectR2PartUrl, UploadChunkResponse, UploadCompleteResponse,
+    DEFAULT_TTL_SECS, MAX_TTL_SECS,
 };
 use crate::r2::{ObjectStore, StoreError, MULTIPART_PART_SIZE};
-use crate::telemetry::ServiceStats;
+use crate::telemetry::{ServiceStats, DEFAULT_RSS_WARN_BYTES};
 
 /// Size of disk read chunks streamed to HTTP downloaders (64 KiB).
 pub const STREAM_CHUNK_SIZE: usize = 64 * 1024;
@@ -37,7 +38,18 @@ const HASH_READ_CHUNK_SIZE: usize = 256 * 1024;
 /// Coalesce incoming HTTP body frames up to 256 KiB per positional `pwrite` batch
 /// (after the initial 512 KiB prefix, which flushes every frame immediately for minimal TTFB).
 const PWRITE_COALESCE_BYTES: usize = 256 * 1024;
+/// Upper bound on any single `pwrite` slice so large frames never allocate or hold multi-MiB buffers.
+const MAX_PWRITE_SLICE_BYTES: usize = 512 * 1024;
 const IMMEDIATE_FLUSH_PREFIX_BYTES: u64 = 512 * 1024;
+
+/// Default global concurrency cap for in-flight R2 `UploadPart` / `put_file` 8 MiB buffers.
+pub const DEFAULT_MAX_GLOBAL_R2_PARTS: usize = 4;
+
+/// Default retention window for idle, unlinked terminal (`Ready`/`Failed`) entry metadata.
+pub const DEFAULT_TERMINAL_METADATA_RETENTION_SECS: u64 = 300;
+
+/// Default cap on idle, unlinked terminal (`Ready`/`Failed`) entries retained in memory.
+pub const DEFAULT_MAX_TERMINAL_ENTRIES: usize = 256;
 
 /// Maximum number of S3/R2 multipart upload parts permitted by the S3 protocol.
 const MAX_S3_MULTIPART_PARTS: u64 = 10_000;
@@ -227,8 +239,16 @@ pub struct RegistryConfig {
     pub r2_part_size: u64,
     /// Maximum number of concurrent in-flight R2 `UploadPart` tasks per chunked upload (default 3).
     pub r2_max_concurrent_parts: usize,
+    /// Global maximum concurrent in-flight R2 `UploadPart` / `put_file` buffers across all uploads (default 4).
+    pub max_global_r2_parts: usize,
     /// Minimum artifact size to use direct-to-R2 presigned multipart upload (default 8 MiB).
     pub direct_r2_min_bytes: u64,
+    /// Retention window for idle, unlinked terminal (`Ready`/`Failed`) entry metadata (default 5 min).
+    pub terminal_metadata_retention: Duration,
+    /// Maximum idle, unlinked terminal (`Ready`/`Failed`) entries retained in memory (default 256).
+    pub max_terminal_entries: usize,
+    /// Process RSS warning threshold in bytes for SLO alerts (default 384 MiB).
+    pub rss_warn_bytes: u64,
 }
 
 impl Default for RegistryConfig {
@@ -248,7 +268,13 @@ impl Default for RegistryConfig {
             r2_commit_retry_backoff: Duration::from_millis(500),
             r2_part_size: MULTIPART_PART_SIZE as u64,
             r2_max_concurrent_parts: 3,
+            max_global_r2_parts: DEFAULT_MAX_GLOBAL_R2_PARTS,
             direct_r2_min_bytes: MULTIPART_PART_SIZE as u64,
+            terminal_metadata_retention: Duration::from_secs(
+                DEFAULT_TERMINAL_METADATA_RETENTION_SECS,
+            ),
+            max_terminal_entries: DEFAULT_MAX_TERMINAL_ENTRIES,
+            rss_warn_bytes: DEFAULT_RSS_WARN_BYTES,
         }
     }
 }
@@ -296,18 +322,20 @@ pub struct StreamMultipartState {
     pub dispatched_bytes: u64,
     pub next_part_number: u32,
     pub semaphore: Arc<Semaphore>,
+    pub global_semaphore: Arc<Semaphore>,
     pub in_flight: JoinSet<Result<(u32, String), StoreError>>,
     pub completed_parts: Vec<(u32, String)>,
     pub failed_error: Option<StoreError>,
 }
 
 impl StreamMultipartState {
-    pub fn new(max_concurrent_parts: usize) -> Self {
+    pub fn new(max_concurrent_parts: usize, global_semaphore: Arc<Semaphore>) -> Self {
         Self {
             r2_upload_id: None,
             dispatched_bytes: 0,
             next_part_number: 1,
             semaphore: Arc::new(Semaphore::new(max_concurrent_parts.max(1))),
+            global_semaphore,
             in_flight: JoinSet::new(),
             completed_parts: Vec::new(),
             failed_error: None,
@@ -561,6 +589,9 @@ pub struct ArtifactMetrics {
     pub spool_bytes_live: AtomicU64,
     pub spools_unlinked: AtomicU64,
     pub reader_stall_waits: AtomicU64,
+    pub direct_r2_uploads_completed: AtomicU64,
+    pub direct_r2_bytes_uploaded: AtomicU64,
+    pub direct_r2_fallbacks_to_relay: AtomicU64,
 }
 
 impl ArtifactMetrics {
@@ -591,6 +622,9 @@ impl ArtifactMetrics {
             spool_bytes_live: self.spool_bytes_live.load(Ordering::Relaxed),
             spools_unlinked: self.spools_unlinked.load(Ordering::Relaxed),
             reader_stall_waits: self.reader_stall_waits.load(Ordering::Relaxed),
+            direct_r2_uploads_completed: self.direct_r2_uploads_completed.load(Ordering::Relaxed),
+            direct_r2_bytes_uploaded: self.direct_r2_bytes_uploaded.load(Ordering::Relaxed),
+            direct_r2_fallbacks_to_relay: self.direct_r2_fallbacks_to_relay.load(Ordering::Relaxed),
         }
     }
 }
@@ -606,6 +640,12 @@ pub struct ArtifactMetricsSnapshot {
     pub spool_bytes_live: u64,
     pub spools_unlinked: u64,
     pub reader_stall_waits: u64,
+    #[serde(default)]
+    pub direct_r2_uploads_completed: u64,
+    #[serde(default)]
+    pub direct_r2_bytes_uploaded: u64,
+    #[serde(default)]
+    pub direct_r2_fallbacks_to_relay: u64,
 }
 
 pub struct ChunkUploadParams<'a> {
@@ -641,6 +681,9 @@ pub struct ArtifactRegistry {
     pub store: Arc<dyn ObjectStore>,
     pub metrics: Arc<ArtifactMetrics>,
     pub stats: Arc<ServiceStats>,
+    /// Global semaphore bounding total concurrent in-flight R2 `UploadPart` / `put_file` buffers
+    /// across all concurrent upload sessions so peak server RAM stays strictly bounded.
+    pub global_r2_part_semaphore: Arc<Semaphore>,
 }
 
 impl ArtifactRegistry {
@@ -657,17 +700,92 @@ impl ArtifactRegistry {
                 let _ = tokio::fs::remove_file(&path).await;
             }
         }
+        let max_global_parts = config.max_global_r2_parts.max(1);
         Ok(Self {
             config,
             entries: RwLock::new(HashMap::new()),
             store,
             metrics: Arc::new(ArtifactMetrics::new_default()),
             stats: Arc::new(ServiceStats::new()),
+            global_r2_part_semaphore: Arc::new(Semaphore::new(max_global_parts)),
         })
     }
 
     pub fn metrics_snapshot(&self) -> ArtifactMetricsSnapshot {
         self.metrics.snapshot()
+    }
+
+    /// Prune idle, unlinked terminal (`Ready`/`Failed`) metadata entries that either exceed
+    /// `terminal_metadata_retention` / `expires_at` or push total terminal entries above
+    /// `max_terminal_entries`. Active/in-flight entries and entries with live leases or spools
+    /// are never touched.
+    pub fn prune_terminal_entries_locked(
+        &self,
+        map: &mut HashMap<String, Arc<ArtifactEntry>>,
+        dry_run: bool,
+    ) -> usize {
+        let now_mono = Instant::now();
+        let now_utc = Utc::now();
+        let retention = self.config.terminal_metadata_retention;
+        let max_terminal = self.config.max_terminal_entries;
+
+        let mut expired_keys = Vec::new();
+        let mut live_terminal: Vec<(String, Instant)> = Vec::new();
+
+        for (key, entry) in map.iter() {
+            if entry.active_stream_leases.load(Ordering::Acquire) > 0 {
+                continue;
+            }
+            let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.reservations.retain(|_, dl| *dl > now_mono);
+            let is_terminal = matches!(st.phase, ArtifactPhase::Ready | ArtifactPhase::Failed);
+            if !is_terminal || !st.reservations.is_empty() || st.spool_present {
+                continue;
+            }
+            let idle = now_mono.saturating_duration_since(st.last_activity);
+            if idle >= retention || st.expires_at <= now_utc {
+                expired_keys.push(key.clone());
+            } else {
+                live_terminal.push((key.clone(), st.last_activity));
+            }
+        }
+
+        let mut to_remove = expired_keys;
+        if live_terminal.len() > max_terminal {
+            live_terminal.sort_by_key(|(_, ts)| *ts);
+            let excess = live_terminal.len() - max_terminal;
+            to_remove.extend(live_terminal.into_iter().take(excess).map(|(k, _)| k));
+        }
+
+        if dry_run {
+            return to_remove.len();
+        }
+
+        let mut pruned = 0usize;
+        for key in to_remove {
+            if let Some(ent) = map.get(&key) {
+                if ent.active_stream_leases.load(Ordering::Acquire) == 0 {
+                    map.remove(&key);
+                    pruned += 1;
+                }
+            }
+        }
+        if pruned > 0 && map.capacity() > 512 && map.len().saturating_mul(4) < map.capacity() {
+            map.shrink_to_fit();
+        }
+        pruned
+    }
+
+    /// Acquire the registry write lock and prune idle terminal entries.
+    pub async fn prune_terminal_entries(&self) -> usize {
+        let mut map = self.entries.write().await;
+        self.prune_terminal_entries_locked(&mut map, false)
+    }
+
+    fn maybe_prune_terminal_entries_locked(&self, map: &mut HashMap<String, Arc<ArtifactEntry>>) {
+        if map.len() > self.config.max_terminal_entries {
+            self.prune_terminal_entries_locked(map, false);
+        }
     }
 
     /// Register an artifact in `Pending` state so downloaders can immediately attach and stall.
@@ -770,6 +888,7 @@ impl ArtifactRegistry {
             stats: self.stats.clone(),
         });
         map.insert(key, entry.clone());
+        self.maybe_prune_terminal_entries_locked(&mut map);
         Ok(entry)
     }
 
@@ -824,6 +943,14 @@ impl ArtifactRegistry {
                         if let Some(ct) = content_type {
                             st.content_type = ct;
                         }
+                        if let Some(req_ttl) = ttl_secs {
+                            let ttl = clamp_ttl(
+                                Some(req_ttl),
+                                self.config.default_ttl_secs,
+                                self.config.max_ttl_secs,
+                            );
+                            st.expires_at = Utc::now() + chrono::Duration::seconds(ttl as i64);
+                        }
                         st.phase = ArtifactPhase::Uploading;
                         st.spool_present = true;
                         st.is_chunked = false;
@@ -855,6 +982,7 @@ impl ArtifactRegistry {
                             false,
                         );
                         map.insert(key.clone(), fresh.clone());
+                        self.maybe_prune_terminal_entries_locked(&mut map);
                         fresh
                     }
                 }
@@ -868,6 +996,7 @@ impl ArtifactRegistry {
                     false,
                 );
                 map.insert(key.clone(), fresh.clone());
+                self.maybe_prune_terminal_entries_locked(&mut map);
                 fresh
             }
         };
@@ -1121,6 +1250,12 @@ impl ArtifactRegistry {
             if attempt > 0 {
                 tokio::time::sleep(self.config.r2_commit_retry_backoff * (attempt as u32)).await;
             }
+            let _global_permit = self
+                .global_r2_part_semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| StoreError::Http("global R2 part semaphore closed".into()))?;
             match self
                 .store
                 .put_file(
@@ -1285,6 +1420,7 @@ impl ArtifactRegistry {
             writer.mp.next_part_number += 1;
 
             let sem = writer.mp.semaphore.clone();
+            let global_sem = writer.mp.global_semaphore.clone();
             let file = writer.file.clone();
             let store = self.store.clone();
             let stats = self.stats.clone();
@@ -1294,10 +1430,14 @@ impl ArtifactRegistry {
             let backoff = self.config.r2_commit_retry_backoff;
 
             writer.mp.in_flight.spawn(async move {
-                let _permit = sem
+                let _entry_permit = sem
                     .acquire_owned()
                     .await
                     .map_err(|_| StoreError::Http("multipart semaphore closed".into()))?;
+                let _global_permit = global_sem
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| StoreError::Http("global R2 part semaphore closed".into()))?;
                 let data = tokio::task::spawn_blocking(move || -> io::Result<Bytes> {
                     let mut buf = vec![0u8; part_len as usize];
                     read_exact_at_file(&file, &mut buf, part_offset)?;
@@ -1428,6 +1568,14 @@ impl ArtifactRegistry {
                         if let Some(ct) = params.content_type {
                             st.content_type = ct;
                         }
+                        if let Some(req_ttl) = params.ttl_secs {
+                            let ttl = clamp_ttl(
+                                Some(req_ttl),
+                                self.config.default_ttl_secs,
+                                self.config.max_ttl_secs,
+                            );
+                            st.expires_at = Utc::now() + chrono::Duration::seconds(ttl as i64);
+                        }
                         st.phase = ArtifactPhase::Uploading;
                         st.is_chunked = true;
                         st.is_direct_r2 = false;
@@ -1482,6 +1630,7 @@ impl ArtifactRegistry {
                                 true,
                             );
                             map.insert(key.clone(), fresh.clone());
+                            self.maybe_prune_terminal_entries_locked(&mut map);
                             LookupResult::Active(fresh)
                         } else {
                             return Err(SpoolError::UploadFailed(
@@ -1500,6 +1649,7 @@ impl ArtifactRegistry {
                     true,
                 );
                 map.insert(key.clone(), fresh.clone());
+                self.maybe_prune_terminal_entries_locked(&mut map);
                 LookupResult::Active(fresh)
             } else {
                 return Err(SpoolError::NotFound(key));
@@ -1611,7 +1761,10 @@ impl ArtifactRegistry {
                     intervals: IntervalSet::new(),
                     hashed_bytes: 0,
                     hasher: Sha256::new(),
-                    mp: StreamMultipartState::new(self.config.r2_max_concurrent_parts),
+                    mp: StreamMultipartState::new(
+                        self.config.r2_max_concurrent_parts,
+                        self.global_r2_part_semaphore.clone(),
+                    ),
                 });
                 self.metrics.uploads_started.fetch_add(1, Ordering::Relaxed);
                 self.stats.uploads_started.fetch_add(1, Ordering::Relaxed);
@@ -1662,15 +1815,44 @@ impl ArtifactRegistry {
                     }
                     chunk_total_bytes += frame_len;
 
-                    // Fast zero-copy path when flushing a single frame immediately.
+                    // Flush `pending` first if combining with `frame` would exceed bounded slice size.
+                    if !pending.is_empty()
+                        && pending.len().saturating_add(frame.len()) > MAX_PWRITE_SLICE_BYTES
+                    {
+                        let batch = pending.split().freeze();
+                        let batch_len = batch.len() as u64;
+                        newly_covered_total += self
+                            .commit_pwrite_slice(&entry, &file, &key, batch_offset, batch)
+                            .await?;
+                        batch_offset += batch_len;
+                        if pending.capacity() > MAX_PWRITE_SLICE_BYTES {
+                            pending = BytesMut::new();
+                        }
+                    }
+
+                    // Fast zero-copy path when flushing bounded slices directly without coalescing.
                     if pending.is_empty()
                         && (batch_offset < IMMEDIATE_FLUSH_PREFIX_BYTES
                             || frame.len() >= PWRITE_COALESCE_BYTES)
                     {
-                        newly_covered_total += self
-                            .commit_pwrite_slice(&entry, &file, &key, batch_offset, frame)
-                            .await?;
-                        batch_offset += frame_len;
+                        if frame.len() <= MAX_PWRITE_SLICE_BYTES {
+                            newly_covered_total += self
+                                .commit_pwrite_slice(&entry, &file, &key, batch_offset, frame)
+                                .await?;
+                            batch_offset += frame_len;
+                        } else {
+                            let mut pos = 0usize;
+                            while pos < frame.len() {
+                                let end = (pos + MAX_PWRITE_SLICE_BYTES).min(frame.len());
+                                let sub = frame.slice(pos..end);
+                                let sub_len = sub.len() as u64;
+                                newly_covered_total += self
+                                    .commit_pwrite_slice(&entry, &file, &key, batch_offset, sub)
+                                    .await?;
+                                batch_offset += sub_len;
+                                pos = end;
+                            }
+                        }
                     } else {
                         pending.extend_from_slice(&frame);
                         if batch_offset < IMMEDIATE_FLUSH_PREFIX_BYTES
@@ -1682,6 +1864,9 @@ impl ArtifactRegistry {
                                 .commit_pwrite_slice(&entry, &file, &key, batch_offset, batch)
                                 .await?;
                             batch_offset += batch_len;
+                            if pending.capacity() > MAX_PWRITE_SLICE_BYTES {
+                                pending = BytesMut::new();
+                            }
                         }
                     }
                 }
@@ -2216,6 +2401,14 @@ impl ArtifactRegistry {
                     // Upload any trailing `< r2_part_size` tail slice as the final multipart part.
                     let remaining = total_bytes.saturating_sub(mp.dispatched_bytes);
                     if remaining > 0 {
+                        let _global_permit = self
+                            .global_r2_part_semaphore
+                            .clone()
+                            .acquire_owned()
+                            .await
+                            .map_err(|_| {
+                                StoreError::Http("global R2 part semaphore closed".into())
+                            })?;
                         let tail_offset = mp.dispatched_bytes;
                         let tail_part_number = mp.next_part_number;
                         let f = file_opt
@@ -2315,13 +2508,13 @@ impl ArtifactRegistry {
             self.config.max_ttl_secs,
         );
         let now_utc = Utc::now();
-        let expires_at = now_utc + chrono::Duration::seconds(ttl as i64);
+        let requested_expires_at = now_utc + chrono::Duration::seconds(ttl as i64);
         let content_type = req
             .content_type
             .unwrap_or_else(|| "application/octet-stream".to_string());
 
         // Check existing entry state & active stream_lease waiters.
-        let existing_pending_uid = {
+        let (existing_pending_uid, existing_pending_expires_at) = {
             let map = self.entries.read().await;
             if let Some(existing) = map.get(&key) {
                 let mut st = existing.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2332,6 +2525,12 @@ impl ArtifactRegistry {
                         let has_waiter = existing.active_stream_leases.load(Ordering::Acquire) > 0
                             || !st.reservations.is_empty();
                         if has_waiter {
+                            self.metrics
+                                .direct_r2_fallbacks_to_relay
+                                .fetch_add(1, Ordering::Relaxed);
+                            self.stats
+                                .direct_r2_fallbacks_to_relay
+                                .fetch_add(1, Ordering::Relaxed);
                             return Ok(DirectR2InitResponse::RelayChunked {
                                 key,
                                 upload_id: Some(st.upload_id.clone()),
@@ -2340,19 +2539,31 @@ impl ArtifactRegistry {
                                         .into(),
                             });
                         }
-                        Some(st.upload_id.clone())
+                        (Some(st.upload_id.clone()), Some(st.expires_at))
                     }
                     ArtifactPhase::Uploading | ArtifactPhase::Committing | ArtifactPhase::Ready => {
                         return Err(SpoolError::Conflict(key));
                     }
-                    ArtifactPhase::Failed => None,
+                    ArtifactPhase::Failed => (None, None),
                 }
             } else {
-                None
+                (None, None)
             }
         };
 
+        let expires_at = if req.ttl_secs.is_some() {
+            requested_expires_at
+        } else {
+            existing_pending_expires_at.unwrap_or(requested_expires_at)
+        };
+
         if req.size_bytes < self.config.direct_r2_min_bytes || req.size_bytes == 0 {
+            self.metrics
+                .direct_r2_fallbacks_to_relay
+                .fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .direct_r2_fallbacks_to_relay
+                .fetch_add(1, Ordering::Relaxed);
             return Ok(DirectR2InitResponse::RelayChunked {
                 key,
                 upload_id: existing_pending_uid,
@@ -2458,6 +2669,7 @@ impl ArtifactRegistry {
                             .upload_id
                             .clone();
                         map.insert(key.clone(), entry);
+                        self.maybe_prune_terminal_entries_locked(&mut map);
                         RegisterDirectOutcome::Registered(uid)
                     }
                 }
@@ -2477,6 +2689,7 @@ impl ArtifactRegistry {
                     .upload_id
                     .clone();
                 map.insert(key.clone(), entry);
+                self.maybe_prune_terminal_entries_locked(&mut map);
                 RegisterDirectOutcome::Registered(uid)
             }
         };
@@ -2485,6 +2698,12 @@ impl ArtifactRegistry {
             RegisterDirectOutcome::Registered(uid) => uid,
             RegisterDirectOutcome::RelayBecauseWaiter(uid) => {
                 let _ = self.store.abort_multipart_upload(&key, &r2_upload_id).await;
+                self.metrics
+                    .direct_r2_fallbacks_to_relay
+                    .fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .direct_r2_fallbacks_to_relay
+                    .fetch_add(1, Ordering::Relaxed);
                 return Ok(DirectR2InitResponse::RelayChunked {
                     key,
                     upload_id: Some(uid),
@@ -2821,6 +3040,18 @@ impl ArtifactRegistry {
         self.stats
             .bytes_uploaded_total
             .fetch_add(head.size_bytes, Ordering::Relaxed);
+        self.metrics
+            .direct_r2_uploads_completed
+            .fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .direct_r2_bytes_uploaded
+            .fetch_add(head.size_bytes, Ordering::Relaxed);
+        self.stats
+            .direct_r2_uploads_completed
+            .fetch_add(1, Ordering::Relaxed);
+        self.stats
+            .direct_r2_bytes_uploaded
+            .fetch_add(head.size_bytes, Ordering::Relaxed);
         self.mark_entry_ready(&entry, head.size_bytes, &final_sha);
 
         Ok(UploadCompleteResponse {
@@ -2908,6 +3139,7 @@ impl ArtifactRegistry {
             });
             let mut map = self.entries.write().await;
             let inserted = map.entry(key).or_insert_with(|| entry).clone();
+            self.maybe_prune_terminal_entries_locked(&mut map);
             return Ok(inserted);
         }
 
@@ -3074,6 +3306,91 @@ impl ArtifactRegistry {
             self.store.delete_object(&key).await?;
         }
         Ok(removed.is_some() || r2_existed)
+    }
+
+    /// Purge all objects under a validated prefix (`<seg1>/<seg2>/...`) from R2 and remove
+    /// matching idle registry entries (`Ready`/`Failed` with 0 active leases and no reservations).
+    /// Requires at least 2 non-empty path segments to prevent accidental bucket wipes.
+    pub async fn delete_prefix(
+        &self,
+        raw_prefix: &str,
+    ) -> Result<DeletePrefixResponse, SpoolError> {
+        let normalized = validate_artifact_prefix(raw_prefix)
+            .map_err(|e| SpoolError::BadRequest(e.to_string()))?;
+        let segment_count = normalized
+            .trim_end_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .count();
+        if segment_count < 2 {
+            return Err(SpoolError::BadRequest(format!(
+                "prefix '{normalized}' must contain at least 2 path segments (e.g. <repo>/<run_id>)"
+            )));
+        }
+
+        // Delete matching R2 objects first so concurrent readers cannot re-hydrate deleted objects.
+        let objects = self.store.list_objects(Some(&normalized)).await?;
+        let mut deleted_r2_objects = 0u64;
+        let mut bytes_reclaimed = 0u64;
+        for obj in objects {
+            if !obj.key.starts_with(&normalized) {
+                continue;
+            }
+            self.store.delete_object(&obj.key).await?;
+            deleted_r2_objects += 1;
+            bytes_reclaimed = bytes_reclaimed.saturating_add(obj.size_bytes);
+        }
+
+        // Remove matching idle entries from the in-memory registry (keep active/in-flight entries safe).
+        let now_mono = Instant::now();
+        let mut removed_entries = Vec::new();
+        {
+            let mut map = self.entries.write().await;
+            let matching_idle_keys: Vec<String> = map
+                .iter()
+                .filter_map(|(k, ent)| {
+                    if !k.starts_with(&normalized) {
+                        return None;
+                    }
+                    if ent.active_stream_leases.load(Ordering::Acquire) > 0 {
+                        return None;
+                    }
+                    let mut st = ent.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.reservations.retain(|_, dl| *dl > now_mono);
+                    let idle = matches!(st.phase, ArtifactPhase::Ready | ArtifactPhase::Failed)
+                        && st.reservations.is_empty();
+                    if idle {
+                        Some(k.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for k in matching_idle_keys {
+                if let Some(ent) = map.remove(&k) {
+                    removed_entries.push(ent);
+                }
+            }
+        }
+        let deleted_entries = removed_entries.len() as u64;
+        for entry in removed_entries {
+            entry.maybe_unlink_spool();
+        }
+
+        info!(
+            prefix = %normalized,
+            deleted_r2_objects,
+            deleted_entries,
+            bytes_reclaimed,
+            "purged artifact prefix"
+        );
+
+        Ok(DeletePrefixResponse {
+            prefix: normalized,
+            deleted_r2_objects,
+            deleted_entries,
+            bytes_reclaimed,
+        })
     }
 }
 

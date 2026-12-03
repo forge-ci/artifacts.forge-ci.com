@@ -17,7 +17,9 @@ use tokio_util::io::ReaderStream;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::chunked::{upload_file_chunked, ChunkedUploadOptions, ChunkedUploadRequest};
+use crate::chunked::{
+    upload_file_with_mode, ChunkedUploadOptions, ChunkedUploadRequest, UploadOutcome,
+};
 use crate::daemon::{HandoffResponse, UploadPriority};
 
 const TAR_STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -141,7 +143,7 @@ pub struct FetchResult {
 #[serde(tag = "via", rename_all = "snake_case")]
 pub enum HandoffOutcome {
     Daemon(HandoffResponse),
-    DirectUpload(UploadCompleteResponse),
+    DirectUpload(UploadOutcome),
 }
 
 struct TempFileGuard(Option<PathBuf>);
@@ -418,7 +420,9 @@ impl ArtifactClient {
             }
         }
 
-        let uploaded = self.upload_file_direct(key, src_path, ttl_secs).await?;
+        let uploaded = self
+            .upload_file_direct_with_mode(key, src_path, ttl_secs)
+            .await?;
         Ok(HandoffOutcome::DirectUpload(uploaded))
     }
 
@@ -606,7 +610,8 @@ impl ArtifactClient {
         Ok(HandoffOutcome::DirectUpload(uploaded))
     }
 
-    /// Directly upload a local file using adaptive pipelined HTTP chunks
+    /// Directly upload a local file using hybrid direct-to-R2 presigned multipart (when
+    /// `size >= direct_r2_min_bytes`) or adaptive pipelined HTTP chunks
     /// (`POST /v1/upload-chunk/{key}` + `POST /v1/upload-complete/{key}`).
     pub async fn upload_file_direct(
         &self,
@@ -614,6 +619,19 @@ impl ArtifactClient {
         src_path: &Path,
         ttl_secs: Option<u64>,
     ) -> Result<UploadCompleteResponse, ClientError> {
+        self.upload_file_direct_with_mode(key, src_path, ttl_secs)
+            .await
+            .map(|o| o.response)
+    }
+
+    /// Directly upload a local file and return both the [`UploadCompleteResponse`] and
+    /// the [`crate::chunked::UploadMode`] (`direct_r2` vs `relay_chunked`) telemetry.
+    pub async fn upload_file_direct_with_mode(
+        &self,
+        key: &str,
+        src_path: &Path,
+        ttl_secs: Option<u64>,
+    ) -> Result<UploadOutcome, ClientError> {
         self.upload_file_direct_with_content_type(
             key,
             src_path,
@@ -629,7 +647,7 @@ impl ArtifactClient {
         src_path: &Path,
         ttl_secs: Option<u64>,
         content_type: &str,
-    ) -> Result<UploadCompleteResponse, ClientError> {
+    ) -> Result<UploadOutcome, ClientError> {
         let (size, sha256) = compute_file_sha256(src_path).await?;
         let req = ChunkedUploadRequest {
             base_url: &self.base_url,
@@ -646,14 +664,14 @@ impl ArtifactClient {
         let max_session_attempts = 3usize;
         let mut session_backoff = self.chunk_upload_opts.initial_chunk_backoff;
         for attempt in 1..=max_session_attempts {
-            match upload_file_chunked(&self.http, &req, &self.chunk_upload_opts).await {
-                Ok(resp) => return Ok(resp),
+            match upload_file_with_mode(&self.http, &req, &self.chunk_upload_opts).await {
+                Ok(outcome) => return Ok(outcome),
                 Err(err) if err.is_retryable() && attempt < max_session_attempts => {
                     warn!(
                         key,
                         attempt,
                         error = %err.message(),
-                        "direct chunked upload session failed transiently; re-registering from offset 0"
+                        "direct upload session failed transiently; retrying from scratch"
                     );
                     tokio::time::sleep(session_backoff).await;
                     session_backoff = (session_backoff * 2).min(Duration::from_secs(30));
@@ -733,6 +751,21 @@ impl ArtifactClient {
             if status == StatusCode::NOT_FOUND && Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 continue;
+            }
+            if status == StatusCode::CONFLICT && Instant::now() < deadline {
+                let body = resp.text().await.unwrap_or_default();
+                if body.contains("directly to R2") || body.contains("retry once ready") {
+                    debug!(
+                        key,
+                        "artifact is uploading directly to R2; polling lease until ready"
+                    );
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue;
+                }
+                return Err(ClientError::ServerStatus {
+                    status: status.as_u16(),
+                    body,
+                });
             }
             if !status.is_success() {
                 let body = resp.text().await.unwrap_or_default();
@@ -1295,6 +1328,38 @@ impl ArtifactClient {
             });
         }
         resp.json::<JanitorReport>()
+            .await
+            .map_err(|e| ClientError::Http(e.to_string()))
+    }
+
+    /// Delete all artifacts matching `prefix` via `DELETE /v1/artifacts/prefix/{prefix}`.
+    pub async fn purge_prefix(&self, prefix: &str) -> Result<serde_json::Value, ClientError> {
+        let clean_prefix = prefix.trim().trim_start_matches('/');
+        if clean_prefix.is_empty() {
+            return Err(ClientError::InvalidPath(
+                "prefix must not be empty".to_string(),
+            ));
+        }
+        let url = format!("{}/v1/artifacts/prefix/{clean_prefix}", self.base_url);
+        let mut req = self.http.delete(&url);
+        if let Some(ref tok) = self.token {
+            if !tok.is_empty() {
+                req = req.bearer_auth(tok);
+            }
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| ClientError::Http(e.to_string()))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ClientError::ServerStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        resp.json::<serde_json::Value>()
             .await
             .map_err(|e| ClientError::Http(e.to_string()))
     }

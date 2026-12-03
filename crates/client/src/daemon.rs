@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
@@ -15,20 +15,22 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use forge_artifacts_core::{validate_artifact_key, ByteRange, RegisterRequest, RegisterResponse};
+use futures::StreamExt;
 use http_body_util::BodyExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::{Notify, RwLock};
+use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock};
 use tokio_util::io::ReaderStream;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::chunked::{
-    upload_file_chunked, ChunkedUploadOptions, ChunkedUploadRequest, DEFAULT_FIRST_CHUNK_SIZE,
-    DEFAULT_MAX_IN_FLIGHT_CHUNKS, DEFAULT_UPLOAD_CHUNK_SIZE,
+    upload_file_with_mode, ChunkedUploadOptions, ChunkedUploadRequest, UploadMode,
+    DEFAULT_DIRECT_R2_MIN_BYTES, DEFAULT_FIRST_CHUNK_SIZE, DEFAULT_MAX_IN_FLIGHT_CHUNKS,
+    DEFAULT_UPLOAD_CHUNK_SIZE,
 };
 
 /// Default local completed-blob LRU cache capacity (4 GiB).
@@ -39,6 +41,12 @@ pub const DEFAULT_LOCAL_CACHE_TTL_SECS: u64 = 900;
 
 /// Header used to prevent infinite peer-to-peer LAN forwarding loops.
 pub const PEER_HOP_HEADER: &str = "x-forge-peer-hop";
+
+/// Persistent local LRU cache index filename inside `spool_dir/cache/`.
+const CACHE_INDEX_FILENAME: &str = "cache-index.json";
+
+/// Schema version for `cache-index.json`.
+const CACHE_INDEX_VERSION: u32 = 1;
 
 /// Upload priority tier for daemon scheduling (`high` > `normal` > `low`, FIFO within tier).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
@@ -105,6 +113,9 @@ pub struct DaemonConfig {
     pub upload_chunk_size: usize,
     /// Maximum concurrent in-flight chunks per upload after chunk 0 (default 3).
     pub max_in_flight_chunks: usize,
+    /// Minimum artifact size in bytes to attempt hybrid direct-to-R2 presigned multipart upload
+    /// before falling back to chunked relay (default 8 MiB; `0` disables direct-to-R2).
+    pub direct_r2_min_bytes: u64,
     /// Allow legacy filesystem-path handoff (`POST /handoff`). Disabled by default when bound to
     /// non-loopback addresses (e.g. `docker0`) to prevent cross-container host file exfiltration.
     pub allow_path_handoff: bool,
@@ -134,6 +145,7 @@ impl DaemonConfig {
             upload_first_chunk_size: DEFAULT_FIRST_CHUNK_SIZE,
             upload_chunk_size: DEFAULT_UPLOAD_CHUNK_SIZE,
             max_in_flight_chunks: DEFAULT_MAX_IN_FLIGHT_CHUNKS,
+            direct_r2_min_bytes: DEFAULT_DIRECT_R2_MIN_BYTES,
             allow_path_handoff: true,
             local_cache_max_bytes: DEFAULT_LOCAL_CACHE_MAX_BYTES,
             local_cache_ttl: Duration::from_secs(DEFAULT_LOCAL_CACHE_TTL_SECS),
@@ -164,6 +176,8 @@ pub struct JobRecord {
     pub status: JobStatus,
     #[serde(default)]
     pub priority: UploadPriority,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_mode: Option<UploadMode>,
     pub attempts: usize,
     pub last_error: Option<String>,
     pub created_at: DateTime<Utc>,
@@ -196,6 +210,20 @@ pub struct HandoffResponse {
     pub status: JobStatus,
     #[serde(default)]
     pub priority: UploadPriority,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+}
+
+/// Atomic telemetry counters exposed by the daemon's `GET /healthz` endpoint.
+#[derive(Debug, Default)]
+pub struct DaemonMetrics {
+    pub local_cache_hits: AtomicU64,
+    pub peer_lan_hits: AtomicU64,
+    pub local_cache_misses: AtomicU64,
+    pub local_cache_bytes_served: AtomicU64,
+    pub peer_lan_bytes_served: AtomicU64,
+    pub direct_r2_uploads: AtomicU64,
+    pub relay_uploads: AtomicU64,
 }
 
 #[derive(Debug, Clone)]
@@ -206,7 +234,42 @@ pub struct CachedBlob {
     pub content_type: String,
     pub cached_at: Instant,
     pub last_accessed: Instant,
+    pub cached_at_utc: DateTime<Utc>,
+    pub last_accessed_utc: DateTime<Utc>,
     access_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedCacheEntry {
+    key: String,
+    file_name: String,
+    size_bytes: u64,
+    sha256: String,
+    content_type: String,
+    cached_at: DateTime<Utc>,
+    last_accessed: DateTime<Utc>,
+    access_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedCacheIndex {
+    version: u32,
+    next_seq: u64,
+    entries: Vec<PersistedCacheEntry>,
+}
+
+fn is_safe_cache_filename(name: &str) -> bool {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name == CACHE_INDEX_FILENAME
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return false;
+    }
+    true
 }
 
 #[derive(Default)]
@@ -222,6 +285,35 @@ impl LocalBlobCache {
         self.next_seq
     }
 
+    fn to_persisted_index(&self) -> PersistedCacheIndex {
+        let mut entries: Vec<PersistedCacheEntry> = self
+            .entries
+            .iter()
+            .filter_map(|(key, blob)| {
+                let file_name = blob.path.file_name()?.to_str()?.to_string();
+                if !is_safe_cache_filename(&file_name) {
+                    return None;
+                }
+                Some(PersistedCacheEntry {
+                    key: key.clone(),
+                    file_name,
+                    size_bytes: blob.size_bytes,
+                    sha256: blob.sha256.clone(),
+                    content_type: blob.content_type.clone(),
+                    cached_at: blob.cached_at_utc,
+                    last_accessed: blob.last_accessed_utc,
+                    access_seq: blob.access_seq,
+                })
+            })
+            .collect();
+        entries.sort_by_key(|e| e.access_seq);
+        PersistedCacheIndex {
+            version: CACHE_INDEX_VERSION,
+            next_seq: self.next_seq,
+            entries,
+        }
+    }
+
     fn evict_expired(&mut self, ttl: Duration) -> Vec<PathBuf> {
         let now = Instant::now();
         let expired_keys: Vec<String> = self
@@ -233,6 +325,26 @@ impl LocalBlobCache {
         let mut removed_paths = Vec::with_capacity(expired_keys.len());
         for key in expired_keys {
             if let Some(removed) = self.entries.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.size_bytes);
+                removed_paths.push(removed.path);
+            }
+        }
+        removed_paths
+    }
+
+    fn evict_over_budget(&mut self, max_bytes: u64, protected_key: Option<&str>) -> Vec<PathBuf> {
+        let mut removed_paths = Vec::new();
+        while self.total_bytes > max_bytes {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(k, _)| protected_key != Some(k.as_str()))
+                .min_by_key(|(_, v)| (v.access_seq, v.last_accessed))
+                .map(|(k, _)| k.clone());
+            let Some(victim_key) = victim else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&victim_key) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.size_bytes);
                 removed_paths.push(removed.path);
             }
@@ -260,6 +372,7 @@ impl LocalBlobCache {
         }
 
         let now = Instant::now();
+        let now_utc = Utc::now();
         let seq = self.alloc_seq();
         self.entries.insert(
             key.clone(),
@@ -270,28 +383,22 @@ impl LocalBlobCache {
                 content_type,
                 cached_at: now,
                 last_accessed: now,
+                cached_at_utc: now_utc,
+                last_accessed_utc: now_utc,
                 access_seq: seq,
             },
         );
         self.total_bytes = self.total_bytes.saturating_add(size_bytes);
 
-        while self.total_bytes > max_bytes {
-            let victim = self
-                .entries
-                .iter()
-                .filter(|(k, _)| k.as_str() != key.as_str())
-                .min_by_key(|(_, v)| (v.access_seq, v.last_accessed))
-                .map(|(k, _)| k.clone());
-            let Some(victim_key) = victim else {
-                break;
-            };
-            if let Some(removed) = self.entries.remove(&victim_key) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.size_bytes);
-                to_remove.push(removed.path);
-            }
-        }
-
+        to_remove.extend(self.evict_over_budget(max_bytes, Some(&key)));
         to_remove
+    }
+
+    fn remove_key(&mut self, key: &str) -> Option<PathBuf> {
+        self.entries.remove(key).map(|removed| {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.size_bytes);
+            removed.path
+        })
     }
 
     fn get_and_touch(&mut self, key: &str, ttl: Duration) -> (Option<CachedBlob>, Vec<PathBuf>) {
@@ -309,8 +416,48 @@ impl LocalBlobCache {
         let seq = self.alloc_seq();
         let entry = self.entries.get_mut(key).expect("entry exists");
         entry.last_accessed = now;
+        entry.last_accessed_utc = Utc::now();
         entry.access_seq = seq;
         (Some(entry.clone()), Vec::new())
+    }
+}
+
+async fn persist_cache_index(
+    cache_dir: &Path,
+    local_cache: &RwLock<LocalBlobCache>,
+    persist_lock: &AsyncMutex<()>,
+) {
+    let _guard = persist_lock.lock().await;
+    let snapshot = {
+        let cache = local_cache.read().await;
+        cache.to_persisted_index()
+    };
+    if let Err(e) = tokio::fs::create_dir_all(cache_dir).await {
+        warn!(error = %e, dir = %cache_dir.display(), "failed to create cache dir for cache-index.json");
+        return;
+    }
+    let final_path = cache_dir.join(CACHE_INDEX_FILENAME);
+    let tmp_path = cache_dir.join(format!("cache-index.{}.tmp", Uuid::new_v4()));
+    let bytes = match serde_json::to_vec_pretty(&snapshot) {
+        Ok(b) => b,
+        Err(e) => {
+            warn!(error = %e, "failed to serialize cache-index.json");
+            return;
+        }
+    };
+    if let Err(e) = tokio::fs::write(&tmp_path, &bytes).await {
+        warn!(error = %e, path = %tmp_path.display(), "failed to write temp cache-index.json");
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return;
+    }
+    if let Err(e) = tokio::fs::rename(&tmp_path, &final_path).await {
+        warn!(
+            error = %e,
+            from = %tmp_path.display(),
+            to = %final_path.display(),
+            "failed to atomically rename cache-index.json"
+        );
+        let _ = tokio::fs::remove_file(&tmp_path).await;
     }
 }
 
@@ -382,6 +529,8 @@ struct WorkerCtx {
     http: Client,
     jobs: Arc<RwLock<HashMap<String, JobRecord>>>,
     local_cache: Arc<RwLock<LocalBlobCache>>,
+    cache_index_lock: Arc<AsyncMutex<()>>,
+    metrics: Arc<DaemonMetrics>,
     queue: Arc<PriorityQueue>,
     cancelled: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
@@ -465,11 +614,22 @@ impl WorkerCtx {
         let _ = self.persist_job(&rec).await;
 
         match self.upload_once(&rec).await {
-            Ok(()) => {
+            Ok(upload_mode) => {
+                match upload_mode {
+                    UploadMode::DirectR2 => {
+                        self.metrics
+                            .direct_r2_uploads
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    UploadMode::RelayChunked => {
+                        self.metrics.relay_uploads.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 info!(
                     job_id = %rec.job_id,
                     key = %rec.key,
                     priority = %rec.priority,
+                    upload_mode = %upload_mode,
                     bytes = rec.size_bytes,
                     attempts = rec.attempts,
                     "background artifact upload completed"
@@ -480,6 +640,7 @@ impl WorkerCtx {
                     let mut map = self.jobs.write().await;
                     if let Some(r) = map.get_mut(&job_id) {
                         r.status = JobStatus::Completed;
+                        r.upload_mode = Some(upload_mode);
                         r.last_error = None;
                         r.updated_at = Utc::now();
                     }
@@ -602,9 +763,10 @@ impl WorkerCtx {
         for path in evicted {
             let _ = tokio::fs::remove_file(path).await;
         }
+        persist_cache_index(&cache_dir, &self.local_cache, &self.cache_index_lock).await;
     }
 
-    async fn upload_once(&self, rec: &JobRecord) -> Result<(), (bool, String)> {
+    async fn upload_once(&self, rec: &JobRecord) -> Result<UploadMode, (bool, String)> {
         let req = ChunkedUploadRequest {
             base_url: &self.config.upstream_url,
             token: (!self.config.upload_token.is_empty())
@@ -621,19 +783,20 @@ impl WorkerCtx {
             first_chunk_size: self.config.upload_first_chunk_size,
             chunk_size: self.config.upload_chunk_size,
             max_in_flight_chunks: self.config.max_in_flight_chunks,
+            direct_r2_min_bytes: self.config.direct_r2_min_bytes,
             max_chunk_retries: 5,
             initial_chunk_backoff: self.config.initial_retry_backoff,
             max_complete_retries: 5,
             test_chunk_delay: self.config.test_chunk_delay,
         };
 
-        match upload_file_chunked(&self.http, &req, &opts).await {
-            Ok(_) => Ok(()),
+        match upload_file_with_mode(&self.http, &req, &opts).await {
+            Ok(outcome) => Ok(outcome.mode),
             Err(err) => {
                 if err.status() == Some(StatusCode::CONFLICT.as_u16())
                     && self.verify_already_ready(&rec.key, &rec.sha256).await
                 {
-                    return Ok(());
+                    return Ok(UploadMode::RelayChunked);
                 }
                 Err((err.is_retryable(), err.message().to_string()))
             }
@@ -672,9 +835,31 @@ pub struct DaemonState {
     peer_http: Client,
     pub jobs: Arc<RwLock<HashMap<String, JobRecord>>>,
     local_cache: Arc<RwLock<LocalBlobCache>>,
+    cache_index_lock: Arc<AsyncMutex<()>>,
+    pub metrics: Arc<DaemonMetrics>,
     queue: Arc<PriorityQueue>,
     in_flight_bytes: Arc<AtomicU64>,
     _shutdown: Arc<ShutdownSignal>,
+}
+
+struct TempBlobGuard(Option<PathBuf>);
+
+impl TempBlobGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempBlobGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 struct InFlightBytesGuard {
@@ -746,6 +931,8 @@ impl DaemonState {
         let config = Arc::new(config);
         let jobs = Arc::new(RwLock::new(HashMap::new()));
         let local_cache = Arc::new(RwLock::new(LocalBlobCache::default()));
+        let cache_index_lock = Arc::new(AsyncMutex::new(()));
+        let metrics = Arc::new(DaemonMetrics::default());
         let queue = Arc::new(PriorityQueue::new());
         let cancelled = Arc::new(AtomicBool::new(false));
         let shutdown_notify = Arc::new(Notify::new());
@@ -760,13 +947,16 @@ impl DaemonState {
             peer_http,
             jobs: jobs.clone(),
             local_cache: local_cache.clone(),
+            cache_index_lock: cache_index_lock.clone(),
+            metrics: metrics.clone(),
             queue: queue.clone(),
             in_flight_bytes: Arc::new(AtomicU64::new(0)),
             _shutdown: shutdown,
         };
 
-        // Clean any stale cached blobs left over from a previous daemon run.
-        state.cleanup_stale_cache_dir().await;
+        // Reload persistent local LRU cache from `cache-index.json`, drop expired/missing files,
+        // and unlink any orphan files inside `spool_dir/cache/`.
+        state.recover_persisted_cache().await;
 
         // Recover unfinished spool jobs before spawning workers so priority order is preserved.
         state.recover_persisted_jobs().await?;
@@ -779,6 +969,8 @@ impl DaemonState {
                 http: http.clone(),
                 jobs: jobs.clone(),
                 local_cache: local_cache.clone(),
+                cache_index_lock: cache_index_lock.clone(),
+                metrics: metrics.clone(),
                 queue: queue.clone(),
                 cancelled: cancelled.clone(),
                 shutdown_notify: shutdown_notify.clone(),
@@ -789,6 +981,8 @@ impl DaemonState {
         // Spawn periodic background TTL expiration janitor for the local LRU cache.
         if config.local_cache_max_bytes > 0 {
             let weak_cache = Arc::downgrade(&local_cache);
+            let janitor_cache_dir = config.spool_dir.join("cache");
+            let janitor_index_lock = cache_index_lock.clone();
             let ttl = config.local_cache_ttl;
             let interval = ttl.clamp(Duration::from_millis(50), Duration::from_secs(30));
             let janitor_cancelled = cancelled.clone();
@@ -814,8 +1008,12 @@ impl DaemonState {
                         let mut guard = cache_arc.write().await;
                         guard.evict_expired(ttl)
                     };
-                    for path in evicted {
-                        let _ = tokio::fs::remove_file(path).await;
+                    if !evicted.is_empty() {
+                        for path in evicted {
+                            let _ = tokio::fs::remove_file(path).await;
+                        }
+                        persist_cache_index(&janitor_cache_dir, &cache_arc, &janitor_index_lock)
+                            .await;
                     }
                 }
             });
@@ -824,12 +1022,181 @@ impl DaemonState {
         Ok(state)
     }
 
-    async fn cleanup_stale_cache_dir(&self) {
+    /// Load `spool_dir/cache/cache-index.json` if present, discard expired/missing/corrupt or
+    /// over-budget entries, reap any orphan files in `spool_dir/cache/`, and atomically rewrite
+    /// `cache-index.json` if needed.
+    async fn recover_persisted_cache(&self) {
         let cache_dir = self.config.spool_dir.join("cache");
+        if tokio::fs::metadata(&cache_dir).await.is_err() {
+            return;
+        }
+
+        // If local caching is disabled on this run, remove all leftover cache files cleanly.
+        if self.config.local_cache_max_bytes == 0 {
+            if let Ok(mut rd) = tokio::fs::read_dir(&cache_dir).await {
+                while let Ok(Some(ent)) = rd.next_entry().await {
+                    let path = ent.path();
+                    if tokio::fs::remove_file(&path).await.is_err() {
+                        let _ = tokio::fs::remove_dir_all(&path).await;
+                    }
+                }
+            }
+            let _ = tokio::fs::remove_dir(&cache_dir).await;
+            return;
+        }
+
+        let index_path = cache_dir.join(CACHE_INDEX_FILENAME);
+        let parsed_index = match tokio::fs::read(&index_path).await {
+            Ok(bytes) => match serde_json::from_slice::<PersistedCacheIndex>(&bytes) {
+                Ok(idx) => Some(idx),
+                Err(e) => {
+                    warn!(
+                        path = %index_path.display(),
+                        error = %e,
+                        "corrupt cache-index.json; resetting local cache and reaping orphans"
+                    );
+                    None
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                warn!(
+                    path = %index_path.display(),
+                    error = %e,
+                    "failed to read cache-index.json; reaping orphans"
+                );
+                None
+            }
+        };
+
+        let mut valid_filenames: HashSet<String> = HashSet::new();
+        let mut recovered_count = 0usize;
+        let mut dropped_count = 0usize;
+
+        if let Some(idx) = parsed_index {
+            let now_utc = Utc::now();
+            let now_inst = Instant::now();
+            let ttl = self.config.local_cache_ttl;
+            let mut valid_entries: Vec<(String, CachedBlob)> = Vec::new();
+            let mut max_seq = idx.next_seq;
+
+            for entry in idx.entries {
+                if !is_safe_cache_filename(&entry.file_name) {
+                    dropped_count += 1;
+                    continue;
+                }
+                let elapsed_signed = now_utc.signed_duration_since(entry.cached_at);
+                let elapsed = if elapsed_signed.num_nanoseconds().unwrap_or(i64::MAX) <= 0 {
+                    Duration::ZERO
+                } else {
+                    elapsed_signed.to_std().unwrap_or(Duration::MAX)
+                };
+                if elapsed >= ttl {
+                    dropped_count += 1;
+                    continue;
+                }
+
+                let blob_path = cache_dir.join(&entry.file_name);
+                let meta = match tokio::fs::symlink_metadata(&blob_path).await {
+                    Ok(m) if m.is_file() => m,
+                    _ => {
+                        dropped_count += 1;
+                        continue;
+                    }
+                };
+                if meta.len() != entry.size_bytes {
+                    dropped_count += 1;
+                    continue;
+                }
+
+                let access_elapsed_signed = now_utc.signed_duration_since(entry.last_accessed);
+                let access_elapsed =
+                    if access_elapsed_signed.num_nanoseconds().unwrap_or(i64::MAX) <= 0 {
+                        Duration::ZERO
+                    } else {
+                        access_elapsed_signed.to_std().unwrap_or(elapsed)
+                    };
+                let cached_at_inst = now_inst.checked_sub(elapsed).unwrap_or(now_inst);
+                let last_accessed_inst = now_inst.checked_sub(access_elapsed).unwrap_or(now_inst);
+                max_seq = max_seq.max(entry.access_seq);
+
+                valid_entries.push((
+                    entry.key,
+                    CachedBlob {
+                        path: blob_path,
+                        size_bytes: entry.size_bytes,
+                        sha256: entry.sha256,
+                        content_type: entry.content_type,
+                        cached_at: cached_at_inst,
+                        last_accessed: last_accessed_inst,
+                        cached_at_utc: entry.cached_at,
+                        last_accessed_utc: entry.last_accessed,
+                        access_seq: entry.access_seq,
+                    },
+                ));
+            }
+
+            // Populate in-memory cache and enforce current `local_cache_max_bytes` budget.
+            let mut cache = self.local_cache.write().await;
+            cache.next_seq = max_seq;
+            for (key, blob) in valid_entries {
+                if let Some(prev) = cache.entries.get(&key) {
+                    if prev.access_seq >= blob.access_seq {
+                        dropped_count += 1;
+                        continue;
+                    }
+                }
+                if let Some(prev) = cache.entries.remove(&key) {
+                    cache.total_bytes = cache.total_bytes.saturating_sub(prev.size_bytes);
+                    dropped_count += 1;
+                }
+                cache.total_bytes = cache.total_bytes.saturating_add(blob.size_bytes);
+                cache.entries.insert(key, blob);
+            }
+            let over_budget = cache.evict_over_budget(self.config.local_cache_max_bytes, None);
+            dropped_count += over_budget.len();
+            recovered_count = cache.entries.len();
+            for blob in cache.entries.values() {
+                if let Some(name) = blob.path.file_name().and_then(|n| n.to_str()) {
+                    valid_filenames.insert(name.to_string());
+                }
+            }
+        }
+
+        if recovered_count > 0 {
+            valid_filenames.insert(CACHE_INDEX_FILENAME.to_string());
+        }
+
+        // Unlink every orphan file (expired blobs, stale blobs, leftover `.tmp` files, or
+        // corrupt `cache-index.json` when nothing survived) inside `spool_dir/cache/`.
+        let mut reaped_orphans = 0usize;
         if let Ok(mut rd) = tokio::fs::read_dir(&cache_dir).await {
             while let Ok(Some(ent)) = rd.next_entry().await {
-                let _ = tokio::fs::remove_file(ent.path()).await;
+                let path = ent.path();
+                let keep = ent
+                    .file_name()
+                    .to_str()
+                    .map(|n| valid_filenames.contains(n))
+                    .unwrap_or(false);
+                if !keep {
+                    reaped_orphans += 1;
+                    if tokio::fs::remove_file(&path).await.is_err() {
+                        let _ = tokio::fs::remove_dir_all(&path).await;
+                    }
+                }
             }
+        }
+
+        if recovered_count > 0 && (dropped_count > 0 || reaped_orphans > 0) {
+            persist_cache_index(&cache_dir, &self.local_cache, &self.cache_index_lock).await;
+        }
+        if recovered_count > 0 || dropped_count > 0 || reaped_orphans > 0 {
+            info!(
+                recovered_count,
+                dropped_count,
+                reaped_orphans,
+                "restored persistent local LRU cache from cache-index.json"
+            );
         }
     }
 
@@ -957,6 +1324,7 @@ impl DaemonState {
             upload_id: upload_id.clone(),
             status: JobStatus::Queued,
             priority,
+            upload_mode: None,
             attempts: 0,
             last_error: None,
             created_at: now,
@@ -981,6 +1349,7 @@ impl DaemonState {
             upload_id,
             status: JobStatus::Queued,
             priority,
+            ttl_secs,
         })
     }
 
@@ -1087,6 +1456,8 @@ impl DaemonState {
                 format!("failed to create spool blob: {e}"),
             )
         })?;
+        // Ensure mid-stream client disconnect / cancellation cannot leak an orphaned `.blob` file.
+        let mut blob_guard = TempBlobGuard::new(blob_path.clone());
 
         let mut hasher = Sha256::new();
         let mut size_bytes = 0u64;
@@ -1097,7 +1468,6 @@ impl DaemonState {
                 Ok(f) => f,
                 Err(e) => {
                     drop(file);
-                    let _ = tokio::fs::remove_file(&blob_path).await;
                     return Err((
                         StatusCode::BAD_REQUEST,
                         format!("streaming handoff interrupted: {e}"),
@@ -1109,7 +1479,6 @@ impl DaemonState {
                 let current_bytes = self.current_spool_bytes().await;
                 if current_bytes.saturating_add(chunk_len) > self.config.max_local_spool_bytes {
                     drop(file);
-                    let _ = tokio::fs::remove_file(&blob_path).await;
                     return Err((
                         StatusCode::INSUFFICIENT_STORAGE,
                         format!(
@@ -1120,7 +1489,6 @@ impl DaemonState {
                 }
                 if let Err(e) = file.write_all(chunk).await {
                     drop(file);
-                    let _ = tokio::fs::remove_file(&blob_path).await;
                     return Err((
                         StatusCode::INTERNAL_SERVER_ERROR,
                         format!("failed to write spool blob: {e}"),
@@ -1134,7 +1502,6 @@ impl DaemonState {
 
         if let Err(e) = file.flush().await {
             drop(file);
-            let _ = tokio::fs::remove_file(&blob_path).await;
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("failed to flush spool blob: {e}"),
@@ -1147,6 +1514,7 @@ impl DaemonState {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "application/octet-stream".to_string());
 
+        blob_guard.disarm();
         let resp = self
             .enqueue_staged_blob(StagedBlob {
                 job_id,
@@ -1229,13 +1597,32 @@ impl DaemonState {
             let mut cache = self.local_cache.write().await;
             cache.get_and_touch(key, self.config.local_cache_ttl)
         };
+        let mut cache_mutated = !expired_paths.is_empty();
         for p in expired_paths {
             let _ = tokio::fs::remove_file(p).await;
         }
         if let Some(entry) = cached {
             if let Ok(file) = File::open(&entry.path).await {
+                if cache_mutated {
+                    let cache_dir = self.config.spool_dir.join("cache");
+                    persist_cache_index(&cache_dir, &self.local_cache, &self.cache_index_lock)
+                        .await;
+                }
                 return Some((file, entry.size_bytes, entry.sha256, entry.content_type));
             }
+            // Cached file vanished on disk; evict stale metadata immediately.
+            let removed = {
+                let mut cache = self.local_cache.write().await;
+                cache.remove_key(key)
+            };
+            if removed.is_some() {
+                cache_mutated = true;
+            }
+        }
+
+        if cache_mutated {
+            let cache_dir = self.config.spool_dir.join("cache");
+            persist_cache_index(&cache_dir, &self.local_cache, &self.cache_index_lock).await;
         }
 
         None
@@ -1331,6 +1718,7 @@ async fn handle_daemon_healthz(State(state): State<DaemonState>) -> impl IntoRes
         .map(|j| j.size_bytes)
         .sum();
     let (local_cache_entries, local_cache_bytes) = state.local_cache_stats().await;
+    let m = &state.metrics;
     Json(serde_json::json!({
         "status": "ok",
         "queued": queued,
@@ -1340,6 +1728,13 @@ async fn handle_daemon_healthz(State(state): State<DaemonState>) -> impl IntoRes
         "local_spool_bytes": local_spool_bytes,
         "local_cache_entries": local_cache_entries,
         "local_cache_bytes": local_cache_bytes,
+        "local_cache_hits": m.local_cache_hits.load(Ordering::Relaxed),
+        "peer_lan_hits": m.peer_lan_hits.load(Ordering::Relaxed),
+        "local_cache_misses": m.local_cache_misses.load(Ordering::Relaxed),
+        "local_cache_bytes_served": m.local_cache_bytes_served.load(Ordering::Relaxed),
+        "peer_lan_bytes_served": m.peer_lan_bytes_served.load(Ordering::Relaxed),
+        "direct_r2_uploads": m.direct_r2_uploads.load(Ordering::Relaxed),
+        "relay_uploads": m.relay_uploads.load(Ordering::Relaxed),
     }))
 }
 
@@ -1366,6 +1761,30 @@ fn parse_priority_header(headers: &HeaderMap) -> Result<UploadPriority, (StatusC
     UploadPriority::from_str(s).map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 
+fn parse_optional_u64_header(
+    headers: &HeaderMap,
+    name: &str,
+) -> Result<Option<u64>, (StatusCode, String)> {
+    let Some(raw) = headers.get(name) else {
+        return Ok(None);
+    };
+    let s = raw.to_str().map(str::trim).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("invalid UTF-8 in {name} header"),
+        )
+    })?;
+    if s.is_empty() {
+        return Ok(None);
+    }
+    s.parse::<u64>().map(Some).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("invalid integer in {name} header: '{s}'"),
+        )
+    })
+}
+
 async fn handle_daemon_stream_handoff(
     State(state): State<DaemonState>,
     AxumPath(raw_key): AxumPath<String>,
@@ -1381,17 +1800,21 @@ async fn handle_daemon_stream_handoff(
     let declared_size = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
+        .map(str::trim)
         .and_then(|s| s.parse::<u64>().ok())
         .or_else(|| {
             headers
                 .get("x-artifact-size")
                 .and_then(|v| v.to_str().ok())
+                .map(str::trim)
                 .and_then(|s| s.parse::<u64>().ok())
         });
-    let ttl_secs = headers
-        .get("x-artifact-ttl-secs")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok());
+    let ttl_secs = match parse_optional_u64_header(&headers, "x-artifact-ttl-secs") {
+        Ok(v) => v,
+        Err((status, msg)) => {
+            return (status, Json(serde_json::json!({ "error": msg }))).into_response();
+        }
+    };
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -1419,6 +1842,7 @@ async fn serve_local_file_response(
     sha256: String,
     content_type: String,
     range_header: Option<&str>,
+    metrics: Arc<DaemonMetrics>,
 ) -> Response {
     let mut resp_headers = HeaderMap::new();
     if let Ok(v) = HeaderValue::from_str(&content_type) {
@@ -1474,7 +1898,14 @@ async fn serve_local_file_response(
             header::CONTENT_RANGE,
             HeaderValue::from_str(&format!("bytes {}-{}/{size_bytes}", parsed.start, end)).unwrap(),
         );
-        let stream = ReaderStream::with_capacity(file.take(len), 64 * 1024);
+        metrics.local_cache_hits.fetch_add(1, Ordering::Relaxed);
+        let stream = ReaderStream::with_capacity(file.take(len), 64 * 1024).inspect(move |res| {
+            if let Ok(chunk) = res {
+                metrics
+                    .local_cache_bytes_served
+                    .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            }
+        });
         return (
             StatusCode::PARTIAL_CONTENT,
             resp_headers,
@@ -1487,7 +1918,14 @@ async fn serve_local_file_response(
         header::CONTENT_LENGTH,
         HeaderValue::from_str(&size_bytes.to_string()).unwrap(),
     );
-    let stream = ReaderStream::with_capacity(file, 64 * 1024);
+    metrics.local_cache_hits.fetch_add(1, Ordering::Relaxed);
+    let stream = ReaderStream::with_capacity(file, 64 * 1024).inspect(move |res| {
+        if let Ok(chunk) = res {
+            metrics
+                .local_cache_bytes_served
+                .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        }
+    });
     (StatusCode::OK, resp_headers, Body::from_stream(stream)).into_response()
 }
 
@@ -1519,6 +1957,7 @@ async fn handle_daemon_local_get(
             sha256,
             content_type,
             range_hdr.as_deref(),
+            state.metrics.clone(),
         )
         .await;
     }
@@ -1557,8 +1996,16 @@ async fn handle_daemon_local_get(
                         out_headers.insert("x-artifact-sha256", val.clone());
                     }
                     out_headers.insert("x-artifact-mode", HeaderValue::from_static("peer-lan"));
-                    return (status, out_headers, Body::from_stream(resp.bytes_stream()))
-                        .into_response();
+                    state.metrics.peer_lan_hits.fetch_add(1, Ordering::Relaxed);
+                    let peer_metrics = state.metrics.clone();
+                    let stream = resp.bytes_stream().inspect(move |res| {
+                        if let Ok(chunk) = res {
+                            peer_metrics
+                                .peer_lan_bytes_served
+                                .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                        }
+                    });
+                    return (status, out_headers, Body::from_stream(stream)).into_response();
                 }
                 Ok(resp) if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE => {
                     let mut out_headers = HeaderMap::new();
@@ -1586,6 +2033,10 @@ async fn handle_daemon_local_get(
         }
     }
 
+    state
+        .metrics
+        .local_cache_misses
+        .fetch_add(1, Ordering::Relaxed);
     (
         StatusCode::NOT_FOUND,
         Json(serde_json::json!({ "error": "artifact not in local cache" })),

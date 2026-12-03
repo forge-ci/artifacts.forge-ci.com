@@ -5,8 +5,9 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use forge_artifact::{
     build_daemon_router, build_peer_router, ArtifactClient, CompressionMode, DaemonConfig,
-    DaemonState, FetchOptions, UploadPriority, DEFAULT_LOCAL_CACHE_MAX_BYTES,
-    DEFAULT_LOCAL_CACHE_TTL_SECS, DEFAULT_ZSTD_LEVEL,
+    DaemonState, FetchOptions, UploadPriority, DEFAULT_DIRECT_R2_MIN_BYTES,
+    DEFAULT_LOCAL_CACHE_MAX_BYTES, DEFAULT_LOCAL_CACHE_TTL_SECS, DEFAULT_MAX_IN_FLIGHT_CHUNKS,
+    DEFAULT_UPLOAD_CHUNK_SIZE, DEFAULT_ZSTD_LEVEL,
 };
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -74,6 +75,30 @@ enum Command {
         /// Optional peer runner daemon URL (e.g. `http://192.168.1.56:7892`) for LAN fallback.
         #[arg(long, env = "FORGE_ARTIFACT_PEER_URL")]
         peer_url: Option<String>,
+        /// Maximum concurrent in-flight HTTP chunks/parts per WAN upload (default 3).
+        #[arg(
+            long,
+            env = "FORGE_ARTIFACT_MAX_IN_FLIGHT_CHUNKS",
+            default_value_t = DEFAULT_MAX_IN_FLIGHT_CHUNKS,
+            value_parser = parse_nonzero_usize
+        )]
+        max_in_flight_chunks: usize,
+        /// Steady-state WAN chunk size in bytes for chunked relay uploads (default 8388608 = 8 MiB).
+        #[arg(
+            long,
+            env = "FORGE_ARTIFACT_CHUNK_SIZE_BYTES",
+            default_value_t = DEFAULT_UPLOAD_CHUNK_SIZE,
+            value_parser = parse_nonzero_usize
+        )]
+        chunk_size_bytes: usize,
+        /// Minimum artifact size in bytes to attempt hybrid direct-to-R2 presigned multipart
+        /// upload before falling back to chunked relay (default 8388608 = 8 MiB; 0 disables).
+        #[arg(
+            long,
+            env = "FORGE_ARTIFACT_DIRECT_R2_MIN_BYTES",
+            default_value_t = DEFAULT_DIRECT_R2_MIN_BYTES
+        )]
+        direct_r2_min_bytes: u64,
     },
     /// Hand off a file or directory bundle to the runner's async uploader daemon (instant return).
     Handoff {
@@ -164,6 +189,30 @@ enum Command {
         #[arg(long, default_value_t = true)]
         include_r2: bool,
     },
+    /// Purge all artifacts matching a key prefix (`DELETE /v1/artifacts/prefix/{prefix}`).
+    PurgePrefix {
+        #[arg(
+            long,
+            env = "FORGE_ARTIFACT_CACHE_URL",
+            default_value = "https://artifacts.forge-ci.com"
+        )]
+        cache_url: String,
+        #[arg(long, env = "FORGE_ARTIFACT_UPLOAD_TOKEN")]
+        token: Option<String>,
+        #[arg(long)]
+        prefix: String,
+    },
+}
+
+fn parse_nonzero_usize(s: &str) -> Result<usize, String> {
+    let val: usize = s
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid positive integer '{s}': {e}"))?;
+    if val == 0 {
+        return Err("value must be >= 1".to_string());
+    }
+    Ok(val)
 }
 
 fn resolve_daemon_url(cli_val: Option<String>) -> Option<String> {
@@ -197,6 +246,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             local_cache_ttl_secs,
             peer_bind,
             peer_url,
+            max_in_flight_chunks,
+            chunk_size_bytes,
+            direct_r2_min_bytes,
         } => {
             let token = if let Some(path) = upload_token_file {
                 std::fs::read_to_string(path)?.trim().to_string()
@@ -210,6 +262,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             cfg.local_cache_max_bytes = local_cache_max_bytes;
             cfg.local_cache_ttl = Duration::from_secs(local_cache_ttl_secs);
             cfg.peer_url = peer_url.filter(|s| !s.trim().is_empty());
+            cfg.max_in_flight_chunks = max_in_flight_chunks;
+            cfg.upload_chunk_size = chunk_size_bytes;
+            cfg.direct_r2_min_bytes = direct_r2_min_bytes;
 
             let state = DaemonState::new(cfg).await?;
             let listener = tokio::net::TcpListener::bind(bind).await?;
@@ -218,6 +273,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 allow_path_handoff = state.config.allow_path_handoff,
                 local_cache_max_bytes = state.config.local_cache_max_bytes,
                 local_cache_ttl_secs = state.config.local_cache_ttl.as_secs(),
+                max_in_flight_chunks = state.config.max_in_flight_chunks,
+                chunk_size_bytes = state.config.upload_chunk_size,
+                direct_r2_min_bytes = state.config.direct_r2_min_bytes,
                 peer_url = state.config.peer_url.as_deref().unwrap_or(""),
                 "forge-artifact daemon listening"
             );
@@ -311,6 +369,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let client = ArtifactClient::new(cache_url, token)?;
             let report = client.sweep(dry_run, include_r2).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Command::PurgePrefix {
+            cache_url,
+            token,
+            prefix,
+        } => {
+            let effective_token = token.filter(|s| !s.trim().is_empty()).or_else(|| {
+                std::env::var("FORGE_ARTIFACT_ADMIN_TOKEN")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+            let client = ArtifactClient::new(cache_url, effective_token)?;
+            let resp = client.purge_prefix(&prefix).await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
         }
     }
     Ok(())
@@ -416,5 +488,102 @@ mod tests {
             "20",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn daemon_cli_wan_chunk_and_direct_r2_flags_parse_and_validate() {
+        let default_daemon = Cli::try_parse_from(["forge-artifact", "daemon"]).unwrap();
+        match default_daemon.cmd {
+            Command::Daemon {
+                max_in_flight_chunks,
+                chunk_size_bytes,
+                direct_r2_min_bytes,
+                ..
+            } => {
+                assert_eq!(max_in_flight_chunks, 3);
+                assert_eq!(chunk_size_bytes, 8_388_608);
+                assert_eq!(direct_r2_min_bytes, 8_388_608);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let custom_daemon = Cli::try_parse_from([
+            "forge-artifact",
+            "daemon",
+            "--max-in-flight-chunks",
+            "6",
+            "--chunk-size-bytes",
+            "4194304",
+            "--direct-r2-min-bytes",
+            "0",
+        ])
+        .unwrap();
+        match custom_daemon.cmd {
+            Command::Daemon {
+                max_in_flight_chunks,
+                chunk_size_bytes,
+                direct_r2_min_bytes,
+                ..
+            } => {
+                assert_eq!(max_in_flight_chunks, 6);
+                assert_eq!(chunk_size_bytes, 4_194_304);
+                assert_eq!(direct_r2_min_bytes, 0);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Zero values for chunk concurrency or chunk size must be rejected.
+        assert!(
+            Cli::try_parse_from(["forge-artifact", "daemon", "--max-in-flight-chunks", "0",])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["forge-artifact", "daemon", "--chunk-size-bytes", "0",]).is_err()
+        );
+    }
+
+    #[test]
+    fn purge_prefix_and_handoff_ttl_cli_parse() {
+        let purge = Cli::try_parse_from([
+            "forge-artifact",
+            "purge-prefix",
+            "--cache-url",
+            "http://127.0.0.1:8080",
+            "--token",
+            "secret-tok",
+            "--prefix",
+            "soldr/12345/",
+        ])
+        .unwrap();
+        match purge.cmd {
+            Command::PurgePrefix {
+                cache_url,
+                token,
+                prefix,
+            } => {
+                assert_eq!(cache_url, "http://127.0.0.1:8080");
+                assert_eq!(token.as_deref(), Some("secret-tok"));
+                assert_eq!(prefix, "soldr/12345/");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let handoff = Cli::try_parse_from([
+            "forge-artifact",
+            "handoff",
+            "--key",
+            "soldr/12345/1/app.tar",
+            "--path",
+            "dist",
+            "--ttl-secs",
+            "1800",
+        ])
+        .unwrap();
+        match handoff.cmd {
+            Command::Handoff { ttl_secs, .. } => {
+                assert_eq!(ttl_secs, Some(1800));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

@@ -843,8 +843,12 @@ impl ArtifactClient {
         key: &str,
         wait_for_registration: Duration,
     ) -> Result<LeaseResponse, ClientError> {
+        const DIRECT_R2_READY_MIN_WAIT: Duration = Duration::from_secs(180);
+
         let lease_url = format!("{}/v1/lease/{}", self.base_url, key.trim_start_matches('/'));
-        let deadline = Instant::now() + wait_for_registration;
+        let start = Instant::now();
+        let not_found_deadline = start + wait_for_registration;
+        let direct_r2_deadline = start + wait_for_registration.max(DIRECT_R2_READY_MIN_WAIT);
 
         loop {
             let mut req = self.http.post(&lease_url);
@@ -856,18 +860,22 @@ impl ArtifactClient {
                 .await
                 .map_err(|e| ClientError::Http(e.to_string()))?;
             let status = resp.status();
-            if status == StatusCode::NOT_FOUND && Instant::now() < deadline {
+            let now = Instant::now();
+            if (status == StatusCode::NOT_FOUND || is_retryable_r2_get_status(status))
+                && now < not_found_deadline
+            {
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 continue;
             }
-            if status == StatusCode::CONFLICT && Instant::now() < deadline {
+            if status == StatusCode::CONFLICT {
                 let body = resp.text().await.unwrap_or_default();
-                if body.contains("directly to R2") || body.contains("retry once ready") {
+                if is_direct_r2_inflight_conflict(&body) && now < direct_r2_deadline {
                     debug!(
                         key,
+                        elapsed_secs = start.elapsed().as_secs(),
                         "artifact is uploading directly to R2; polling lease until ready"
                     );
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
                     continue;
                 }
                 return Err(ClientError::ServerStatus {
@@ -2135,6 +2143,11 @@ pub fn extract_tar_atomic(tar_path: &Path, dest_dir: &Path) -> Result<(), Client
     Ok(())
 }
 
+fn is_direct_r2_inflight_conflict(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("directly to r2") || lower.contains("retry once ready")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2563,5 +2576,16 @@ mod tests {
                 "expected {fatal} to fail fast"
             );
         }
+    }
+
+    #[test]
+    fn direct_r2_inflight_conflict_classifier_matches_expected_bodies() {
+        assert!(is_direct_r2_inflight_conflict(
+            r#"{"error":"clud/123/bundle.tar is uploading directly to R2; retry once ready","code":"conflict"}"#
+        ));
+        assert!(is_direct_r2_inflight_conflict("retry once ready"));
+        assert!(!is_direct_r2_inflight_conflict(
+            r#"{"error":"key already committed with different digest","code":"conflict"}"#
+        ));
     }
 }

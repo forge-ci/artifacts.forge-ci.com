@@ -17,5 +17,6 @@ pub use client::{
 pub use daemon::{
     build_daemon_router, build_peer_router, CachedBlob, DaemonConfig, DaemonMetrics, DaemonState,
     HandoffRequest, HandoffResponse, JobRecord, JobStatus, UploadPriority,
-    DEFAULT_LOCAL_CACHE_MAX_BYTES, DEFAULT_LOCAL_CACHE_TTL_SECS, PEER_HOP_HEADER,
+    DEFAULT_LOCAL_CACHE_MAX_BYTES, DEFAULT_LOCAL_CACHE_TTL_SECS,
+    DEFAULT_MAX_RETAINED_TERMINAL_JOBS, DEFAULT_TERMINAL_JOB_RETENTION_SECS, PEER_HOP_HEADER,
 };

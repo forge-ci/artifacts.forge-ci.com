@@ -3883,3 +3883,285 @@ async fn daemon_20_purge_prefix_client_and_cli_subcommand() {
         vec!["soldr/2000/".to_string(), "soldr/2026/run-99/".to_string()]
     );
 }
+
+/// 21. Issue #13: Lock-free `active_spool_bytes` atomic tracking, bounded terminal `JobRecord`
+///     pruning (`max_retained_terminal_jobs`), and monotonic `/healthz` `completed`/`failed` counters.
+#[tokio::test]
+async fn daemon_21_bounded_terminal_jobs_pruning_monotonic_healthz_and_atomic_spool_bytes() {
+    let tmp = TempDir::new().unwrap();
+    let m_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let m_addr = m_listener.local_addr().unwrap();
+    let m_url = format!("http://{m_addr}");
+
+    // Mock upstream: `soldr/fail/*` returns 403 Forbidden (fatal failure); everything else succeeds.
+    let router = Router::new()
+        .route(
+            "/v1/artifacts/register",
+            axum::routing::post(
+                |axum::Json(req): axum::Json<forge_artifacts_core::RegisterRequest>| async move {
+                    if req.key.starts_with("soldr/fail/") {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            axum::Json(serde_json::json!({ "error": "forbidden" })),
+                        );
+                    }
+                    (
+                        StatusCode::CREATED,
+                        axum::Json(serde_json::json!({
+                            "key": req.key,
+                            "upload_id": format!("uid-{}", req.key),
+                            "state": "pending",
+                            "upload_url": format!("/v1/upload/{}", req.key),
+                            "download_url": format!("/v1/artifacts/{}", req.key),
+                            "lease_url": format!("/v1/lease/{}", req.key),
+                            "expires_at": "2099-01-01T00:00:00Z",
+                        })),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/v1/upload-chunk/{*key}",
+            axum::routing::post(
+                |AxumPath(key): AxumPath<String>, body: axum::body::Bytes| async move {
+                    axum::Json(forge_artifacts_core::UploadChunkResponse {
+                        key,
+                        upload_id: "uid".into(),
+                        written_bytes: body.len() as u64,
+                        deduplicated: false,
+                    })
+                },
+            ),
+        )
+        .route(
+            "/v1/upload-complete/{*key}",
+            axum::routing::post(|AxumPath(key): AxumPath<String>| async move {
+                axum::Json(forge_artifacts_core::UploadCompleteResponse {
+                    key,
+                    upload_id: "uid".into(),
+                    state: forge_artifacts_core::ArtifactPhase::Ready,
+                    size_bytes: 64,
+                    sha256: "0".repeat(64),
+                    expires_at: "2099-01-01T00:00:00Z".into(),
+                })
+            }),
+        );
+    tokio::spawn(async move {
+        let _ = axum::serve(m_listener, router).await;
+    });
+
+    let mut dcfg = DaemonConfig::new(&m_url, "up-tok", tmp.path().join("daemon-spool"));
+    dcfg.max_retained_terminal_jobs = 3;
+    dcfg.local_cache_max_bytes = 0;
+    let dstate = DaemonState::new(dcfg).await.unwrap();
+    let dstate_check = dstate.clone();
+    let d_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let d_addr = d_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(d_listener, build_daemon_router(dstate)).await;
+    });
+
+    let http = reqwest::Client::new();
+    for i in 0..8 {
+        let resp = http
+            .put(format!("http://{d_addr}/v1/handoff/soldr/ok/job-{i}.bin"))
+            .body(vec![i as u8; 64])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    }
+    for i in 0..2 {
+        let resp = http
+            .put(format!("http://{d_addr}/v1/handoff/soldr/fail/bad-{i}.bin"))
+            .body(vec![0xFFu8; 64])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    }
+
+    // Wait until all 10 jobs reach terminal state (8 completed + 2 failed).
+    let mut healthz = serde_json::Value::Null;
+    for _ in 0..100 {
+        healthz = http
+            .get(format!("http://{d_addr}/healthz"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if healthz["completed"] == 8 && healthz["failed"] == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert_eq!(
+        healthz["completed"], 8,
+        "completed counter must be monotonic"
+    );
+    assert_eq!(healthz["failed"], 2, "failed counter must be monotonic");
+    assert_eq!(healthz["queued"], 0);
+    assert_eq!(healthz["uploading"], 0);
+    assert_eq!(
+        healthz["local_spool_bytes"], 0,
+        "atomic active_spool_bytes must return to 0 after all jobs complete/fail"
+    );
+
+    // In-memory `jobs` map MUST be bounded by `max_retained_terminal_jobs == 3`!
+    let retained = dstate_check.jobs.read().await.len();
+    assert_eq!(
+        retained, 3,
+        "expected terminal jobs map pruned to max_retained_terminal_jobs=3, got {retained}"
+    );
+}
+
+/// 22. Issue #13: Concurrent `ArtifactClient::fetch()` calls targeting same-stem files (`foo.tar`
+///     and `foo.bin`) in the same directory never clobber each other's temp files, and failed
+///     fetches cleanly remove their temp `.forge-part-<uuid>` files via RAII drop.
+#[tokio::test]
+async fn daemon_22_concurrent_fetch_same_stem_unique_part_files_and_raii_cleanup() {
+    let tmp = TempDir::new().unwrap();
+    let payload_tar = Arc::new(vec![0xAAu8; 256 * 1024]);
+    let payload_bin = Arc::new(vec![0xBBu8; 256 * 1024]);
+    let sha_tar = Arc::new(hex::encode(Sha256::digest(payload_tar.as_slice())));
+    let sha_bin = Arc::new(hex::encode(Sha256::digest(payload_bin.as_slice())));
+
+    // Mock local daemon streaming payloads in slow 32 KiB chunks so concurrent fetches genuinely overlap!
+    let make_slow_stream = |data: Arc<Vec<u8>>| {
+        let chunks: Vec<Result<bytes::Bytes, std::io::Error>> = data
+            .chunks(32 * 1024)
+            .map(|c| Ok(bytes::Bytes::copy_from_slice(c)))
+            .collect();
+        futures::stream::unfold(chunks.into_iter(), |mut iter| async move {
+            let next = iter.next()?;
+            tokio::time::sleep(Duration::from_millis(8)).await;
+            Some((next, iter))
+        })
+    };
+
+    let p_tar = payload_tar.clone();
+    let s_tar = sha_tar.clone();
+    let p_bin = payload_bin.clone();
+    let s_bin = sha_bin.clone();
+    let p_bad = payload_tar.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mock_daemon_url = format!("http://{addr}");
+
+    let router = Router::new()
+        .route(
+            "/v1/local/test/foo.tar",
+            get(move || {
+                let data = p_tar.clone();
+                let sha = s_tar.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        [(
+                            axum::http::HeaderName::from_static("x-artifact-sha256"),
+                            axum::http::HeaderValue::from_str(&sha).unwrap(),
+                        )],
+                        axum::body::Body::from_stream(make_slow_stream(data)),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/local/test/foo.bin",
+            get(move || {
+                let data = p_bin.clone();
+                let sha = s_bin.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        [(
+                            axum::http::HeaderName::from_static("x-artifact-sha256"),
+                            axum::http::HeaderValue::from_str(&sha).unwrap(),
+                        )],
+                        axum::body::Body::from_stream(make_slow_stream(data)),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/local/test/corrupt.tar",
+            get(move || {
+                let data = p_bad.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        [(
+                            axum::http::HeaderName::from_static("x-artifact-sha256"),
+                            axum::http::HeaderValue::from_static(
+                                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                            ),
+                        )],
+                        (*data).clone(),
+                    )
+                }
+            }),
+        );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let out_dir = tmp.path().join("shared-out");
+    let foo_tar = out_dir.join("foo.tar");
+    let foo_bin = out_dir.join("foo.bin");
+    let bad_tar = out_dir.join("bad.tar");
+
+    let c1 = ArtifactClient::new("http://127.0.0.1:1", None).unwrap();
+    let c2 = ArtifactClient::new("http://127.0.0.1:1", None).unwrap();
+    let c3 = ArtifactClient::new("http://127.0.0.1:1", None).unwrap();
+
+    let (r_tar, r_bin, r_bad) = tokio::join!(
+        c1.fetch(
+            "test/foo.tar",
+            &foo_tar,
+            FetchOptions {
+                daemon_url: Some(mock_daemon_url.clone()),
+                ..Default::default()
+            }
+        ),
+        c2.fetch(
+            "test/foo.bin",
+            &foo_bin,
+            FetchOptions {
+                daemon_url: Some(mock_daemon_url.clone()),
+                ..Default::default()
+            }
+        ),
+        c3.fetch(
+            "test/corrupt.tar",
+            &bad_tar,
+            FetchOptions {
+                daemon_url: Some(mock_daemon_url.clone()),
+                ..Default::default()
+            }
+        ),
+    );
+
+    let r_tar = r_tar.unwrap();
+    let r_bin = r_bin.unwrap();
+    assert!(matches!(
+        r_bad.unwrap_err(),
+        ClientError::DigestMismatch { .. }
+    ));
+
+    assert_eq!(r_tar.sha256, *sha_tar);
+    assert_eq!(r_bin.sha256, *sha_bin);
+    assert_eq!(std::fs::read(&foo_tar).unwrap(), *payload_tar);
+    assert_eq!(std::fs::read(&foo_bin).unwrap(), *payload_bin);
+    assert!(!bad_tar.exists());
+
+    // Zero leftover `.forge-part-*` files in `out_dir`!
+    let mut entries: Vec<String> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, vec!["foo.bin".to_string(), "foo.tar".to_string()]);
+}

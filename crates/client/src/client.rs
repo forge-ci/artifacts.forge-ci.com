@@ -156,6 +156,10 @@ impl TempFileGuard {
     fn path(&self) -> &Path {
         self.0.as_deref().expect("temp file path present")
     }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
 }
 
 impl Drop for TempFileGuard {
@@ -164,6 +168,18 @@ impl Drop for TempFileGuard {
             let _ = std::fs::remove_file(p);
         }
     }
+}
+
+fn make_fetch_part_path(dest_path: &Path) -> PathBuf {
+    let parent = dest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = dest_path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_else(|| std::borrow::Cow::Borrowed("artifact"));
+    parent.join(format!(".{file_name}.forge-part-{}", Uuid::new_v4()))
 }
 
 struct StagingDirGuard(Option<PathBuf>);
@@ -803,29 +819,25 @@ impl ArtifactClient {
                 tokio::fs::create_dir_all(parent).await?;
             }
         }
-        let part_path = dest_path.with_extension("forge-part");
+        // Unique sibling temp file per call with RAII cleanup so concurrent fetches targeting
+        // files with the same stem (e.g. `foo.tar` and `foo.bin`) never collide or leak on error.
+        let mut part_guard = TempFileGuard::new(make_fetch_part_path(dest_path));
 
         // 1. Local / peer LAN cache fast-path.
         if let Some(durl) = opts.daemon_url.as_deref().filter(|s| !s.trim().is_empty()) {
             if let Some((resp, header_sha)) = self.probe_local_daemon(durl, key).await {
-                let (written, actual_sha) = match write_response_to_file(resp, &part_path).await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let _ = tokio::fs::remove_file(&part_path).await;
-                        return Err(e);
-                    }
-                };
+                let (written, actual_sha) = write_response_to_file(resp, part_guard.path()).await?;
                 let verify_target = opts.expected_sha256.or(header_sha);
                 if let Some(exp) = verify_target {
                     if exp != actual_sha {
-                        let _ = tokio::fs::remove_file(&part_path).await;
                         return Err(ClientError::DigestMismatch {
                             expected: exp,
                             actual: actual_sha,
                         });
                     }
                 }
-                tokio::fs::rename(&part_path, dest_path).await?;
+                tokio::fs::rename(part_guard.path(), dest_path).await?;
+                part_guard.disarm();
                 return Ok(FetchResult {
                     key: key.to_string(),
                     mode: "local_lan".to_string(),
@@ -842,7 +854,9 @@ impl ArtifactClient {
         let (mode, expected_sha, total_written, actual_sha) = match lease {
             LeaseResponse::RedirectR2 { url, sha256, .. } => {
                 info!(key, "fetching artifact directly from presigned R2 URL");
-                let (written, got_sha) = self.download_url_to_file(&url, &part_path, false).await?;
+                let (written, got_sha) = self
+                    .download_url_to_file(&url, part_guard.path(), false)
+                    .await?;
                 ("r2_direct".to_string(), sha256, written, got_sha)
             }
             LeaseResponse::StreamLease {
@@ -856,7 +870,11 @@ impl ArtifactClient {
                         format!("{}{}", self.base_url, stream_url)
                     };
                 let (written, got_sha) = self
-                    .download_stream_with_resume(&full_url, &part_path, opts.max_stream_retries)
+                    .download_stream_with_resume(
+                        &full_url,
+                        part_guard.path(),
+                        opts.max_stream_retries,
+                    )
                     .await?;
                 // If SHA-256 wasn't known at lease start, fetch final SHA-256 via HEAD now!
                 let final_sha = match sha256 {
@@ -870,7 +888,6 @@ impl ArtifactClient {
         let verify_target = opts.expected_sha256.or(expected_sha);
         if let Some(exp) = verify_target {
             if exp != actual_sha {
-                let _ = tokio::fs::remove_file(&part_path).await;
                 return Err(ClientError::DigestMismatch {
                     expected: exp,
                     actual: actual_sha,
@@ -878,7 +895,8 @@ impl ArtifactClient {
             }
         }
 
-        tokio::fs::rename(&part_path, dest_path).await?;
+        tokio::fs::rename(part_guard.path(), dest_path).await?;
+        part_guard.disarm();
         Ok(FetchResult {
             key: key.to_string(),
             mode,
@@ -2412,5 +2430,27 @@ mod tests {
         let out_trunc = tmp.path().join("out-trunc");
         std::fs::create_dir_all(&out_trunc).unwrap();
         assert!(unpack_tar_strict(truncated, &out_trunc).is_err());
+    }
+
+    #[test]
+    fn make_fetch_part_path_produces_unique_sibling_hidden_paths() {
+        let dir = Path::new("/tmp/v0.5.0/out");
+        let p_tar_1 = make_fetch_part_path(&dir.join("foo.tar"));
+        let p_tar_2 = make_fetch_part_path(&dir.join("foo.tar"));
+        let p_bin = make_fetch_part_path(&dir.join("foo.bin"));
+        let p_noext = make_fetch_part_path(&dir.join("soldr"));
+
+        assert_eq!(p_tar_1.parent(), Some(dir));
+        assert_eq!(p_bin.parent(), Some(dir));
+        assert_eq!(p_noext.parent(), Some(dir));
+        assert_ne!(p_tar_1, p_tar_2);
+        assert_ne!(p_tar_1, p_bin);
+
+        let n_tar = p_tar_1.file_name().unwrap().to_str().unwrap();
+        let n_bin = p_bin.file_name().unwrap().to_str().unwrap();
+        let n_noext = p_noext.file_name().unwrap().to_str().unwrap();
+        assert!(n_tar.starts_with(".foo.tar.forge-part-"));
+        assert!(n_bin.starts_with(".foo.bin.forge-part-"));
+        assert!(n_noext.starts_with(".soldr.forge-part-"));
     }
 }

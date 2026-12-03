@@ -42,6 +42,12 @@ pub const DEFAULT_LOCAL_CACHE_TTL_SECS: u64 = 900;
 /// Header used to prevent infinite peer-to-peer LAN forwarding loops.
 pub const PEER_HOP_HEADER: &str = "x-forge-peer-hop";
 
+/// Default maximum number of terminal (`Completed`/`Failed`) job records retained in memory.
+pub const DEFAULT_MAX_RETAINED_TERMINAL_JOBS: usize = 256;
+
+/// Default maximum age (24 hours) for retaining terminal (`Completed`/`Failed`) job records in memory.
+pub const DEFAULT_TERMINAL_JOB_RETENTION_SECS: u64 = 24 * 3600;
+
 /// Persistent local LRU cache index filename inside `spool_dir/cache/`.
 const CACHE_INDEX_FILENAME: &str = "cache-index.json";
 
@@ -125,6 +131,10 @@ pub struct DaemonConfig {
     pub local_cache_ttl: Duration,
     /// Optional peer daemon read-only LAN URL (e.g. `http://192.168.1.56:7892`) for LAN fallback.
     pub peer_url: Option<String>,
+    /// Maximum number of terminal (`Completed`/`Failed`) job records kept in memory for `/status/{id}`.
+    pub max_retained_terminal_jobs: usize,
+    /// Maximum age for terminal (`Completed`/`Failed`) job records kept in memory.
+    pub terminal_job_retention: Duration,
 }
 
 impl DaemonConfig {
@@ -150,6 +160,8 @@ impl DaemonConfig {
             local_cache_max_bytes: DEFAULT_LOCAL_CACHE_MAX_BYTES,
             local_cache_ttl: Duration::from_secs(DEFAULT_LOCAL_CACHE_TTL_SECS),
             peer_url: None,
+            max_retained_terminal_jobs: DEFAULT_MAX_RETAINED_TERMINAL_JOBS,
+            terminal_job_retention: Duration::from_secs(DEFAULT_TERMINAL_JOB_RETENTION_SECS),
         }
     }
 }
@@ -217,6 +229,8 @@ pub struct HandoffResponse {
 /// Atomic telemetry counters exposed by the daemon's `GET /healthz` endpoint.
 #[derive(Debug, Default)]
 pub struct DaemonMetrics {
+    pub completed_jobs: AtomicU64,
+    pub failed_jobs: AtomicU64,
     pub local_cache_hits: AtomicU64,
     pub peer_lan_hits: AtomicU64,
     pub local_cache_misses: AtomicU64,
@@ -224,6 +238,67 @@ pub struct DaemonMetrics {
     pub peer_lan_bytes_served: AtomicU64,
     pub direct_r2_uploads: AtomicU64,
     pub relay_uploads: AtomicU64,
+}
+
+fn saturating_sub_atomic(counter: &AtomicU64, delta: u64) {
+    if delta == 0 {
+        return;
+    }
+    let mut cur = counter.load(Ordering::Relaxed);
+    while let Err(next) = counter.compare_exchange_weak(
+        cur,
+        cur.saturating_sub(delta),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        cur = next;
+    }
+}
+
+/// Prune terminal (`Completed` / `Failed`) job records older than `max_age` or exceeding
+/// `max_retained` (evicting oldest `updated_at` first). Active (`Queued` / `Uploading`) jobs
+/// are NEVER pruned.
+fn prune_terminal_jobs(
+    jobs: &mut HashMap<String, JobRecord>,
+    max_retained: usize,
+    max_age: Duration,
+    now: DateTime<Utc>,
+) -> usize {
+    let mut removed = 0usize;
+
+    // 1. Drop terminal entries exceeding retention age.
+    let expired_ids: Vec<String> = jobs
+        .iter()
+        .filter(|(_, rec)| matches!(rec.status, JobStatus::Completed | JobStatus::Failed))
+        .filter(|(_, rec)| {
+            let age = now.signed_duration_since(rec.updated_at);
+            age.to_std().map(|d| d >= max_age).unwrap_or(false)
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in expired_ids {
+        if jobs.remove(&id).is_some() {
+            removed += 1;
+        }
+    }
+
+    // 2. Enforce bounded terminal entry cap (oldest `updated_at`, then `created_at`, then `job_id`).
+    let mut terminal: Vec<(DateTime<Utc>, DateTime<Utc>, String)> = jobs
+        .iter()
+        .filter(|(_, rec)| matches!(rec.status, JobStatus::Completed | JobStatus::Failed))
+        .map(|(id, rec)| (rec.updated_at, rec.created_at, id.clone()))
+        .collect();
+    if terminal.len() > max_retained {
+        terminal.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        let excess = terminal.len() - max_retained;
+        for (_, _, id) in terminal.into_iter().take(excess) {
+            if jobs.remove(&id).is_some() {
+                removed += 1;
+            }
+        }
+    }
+
+    removed
 }
 
 #[derive(Debug, Clone)]
@@ -531,6 +606,7 @@ struct WorkerCtx {
     local_cache: Arc<RwLock<LocalBlobCache>>,
     cache_index_lock: Arc<AsyncMutex<()>>,
     metrics: Arc<DaemonMetrics>,
+    active_spool_bytes: Arc<AtomicU64>,
     queue: Arc<PriorityQueue>,
     cancelled: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
@@ -636,14 +712,23 @@ impl WorkerCtx {
                 );
                 let _ = tokio::fs::remove_file(self.manifest_path(&job_id)).await;
                 self.cache_or_delete_completed_blob(&rec).await;
+                saturating_sub_atomic(&self.active_spool_bytes, rec.size_bytes);
+                self.metrics.completed_jobs.fetch_add(1, Ordering::Relaxed);
                 {
                     let mut map = self.jobs.write().await;
+                    let now = Utc::now();
                     if let Some(r) = map.get_mut(&job_id) {
                         r.status = JobStatus::Completed;
                         r.upload_mode = Some(upload_mode);
                         r.last_error = None;
-                        r.updated_at = Utc::now();
+                        r.updated_at = now;
                     }
+                    prune_terminal_jobs(
+                        &mut map,
+                        self.config.max_retained_terminal_jobs,
+                        self.config.terminal_job_retention,
+                        now,
+                    );
                 }
             }
             Err((retryable, err_msg)) => {
@@ -659,10 +744,11 @@ impl WorkerCtx {
                 let exhausted = !retryable || rec.attempts >= self.config.max_retries;
                 let updated_rec = {
                     let mut map = self.jobs.write().await;
-                    if let Some(r) = map.get_mut(&job_id) {
+                    let now = Utc::now();
+                    let updated = if let Some(r) = map.get_mut(&job_id) {
                         r.last_error = Some(err_msg.clone());
                         r.upload_id = None; // Next attempt will start fresh if server failed old session.
-                        r.updated_at = Utc::now();
+                        r.updated_at = now;
                         if exhausted {
                             r.status = JobStatus::Failed;
                         } else {
@@ -671,9 +757,20 @@ impl WorkerCtx {
                         Some(r.clone())
                     } else {
                         None
+                    };
+                    if exhausted {
+                        prune_terminal_jobs(
+                            &mut map,
+                            self.config.max_retained_terminal_jobs,
+                            self.config.terminal_job_retention,
+                            now,
+                        );
                     }
+                    updated
                 };
                 if exhausted {
+                    saturating_sub_atomic(&self.active_spool_bytes, rec.size_bytes);
+                    self.metrics.failed_jobs.fetch_add(1, Ordering::Relaxed);
                     error!(job_id = %rec.job_id, key = %rec.key, "exhausted upload retries; cleaning local spool");
                     let _ = tokio::fs::remove_file(&rec.blob_path).await;
                     let _ = tokio::fs::remove_file(self.manifest_path(&job_id)).await;
@@ -838,6 +935,7 @@ pub struct DaemonState {
     cache_index_lock: Arc<AsyncMutex<()>>,
     pub metrics: Arc<DaemonMetrics>,
     queue: Arc<PriorityQueue>,
+    active_spool_bytes: Arc<AtomicU64>,
     in_flight_bytes: Arc<AtomicU64>,
     _shutdown: Arc<ShutdownSignal>,
 }
@@ -883,17 +981,7 @@ impl InFlightBytesGuard {
 
 impl Drop for InFlightBytesGuard {
     fn drop(&mut self) {
-        if self.tracked > 0 {
-            let mut cur = self.counter.load(Ordering::Relaxed);
-            while let Err(next) = self.counter.compare_exchange_weak(
-                cur,
-                cur.saturating_sub(self.tracked),
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                cur = next;
-            }
-        }
+        saturating_sub_atomic(&self.counter, self.tracked);
     }
 }
 
@@ -934,6 +1022,7 @@ impl DaemonState {
         let cache_index_lock = Arc::new(AsyncMutex::new(()));
         let metrics = Arc::new(DaemonMetrics::default());
         let queue = Arc::new(PriorityQueue::new());
+        let active_spool_bytes = Arc::new(AtomicU64::new(0));
         let cancelled = Arc::new(AtomicBool::new(false));
         let shutdown_notify = Arc::new(Notify::new());
         let shutdown = Arc::new(ShutdownSignal {
@@ -950,6 +1039,7 @@ impl DaemonState {
             cache_index_lock: cache_index_lock.clone(),
             metrics: metrics.clone(),
             queue: queue.clone(),
+            active_spool_bytes: active_spool_bytes.clone(),
             in_flight_bytes: Arc::new(AtomicU64::new(0)),
             _shutdown: shutdown,
         };
@@ -971,6 +1061,7 @@ impl DaemonState {
                 local_cache: local_cache.clone(),
                 cache_index_lock: cache_index_lock.clone(),
                 metrics: metrics.clone(),
+                active_spool_bytes: active_spool_bytes.clone(),
                 queue: queue.clone(),
                 cancelled: cancelled.clone(),
                 shutdown_notify: shutdown_notify.clone(),
@@ -1247,7 +1338,9 @@ impl DaemonState {
         for rec in recovered {
             let job_id = rec.job_id.clone();
             let priority = rec.priority;
+            let sz = rec.size_bytes;
             jobs.insert(job_id.clone(), rec);
+            self.active_spool_bytes.fetch_add(sz, Ordering::Relaxed);
             self.queue.push(priority, job_id);
         }
         Ok(())
@@ -1269,14 +1362,11 @@ impl DaemonState {
         Ok(())
     }
 
-    async fn current_spool_bytes(&self) -> u64 {
-        let map = self.jobs.read().await;
-        let queued: u64 = map
-            .values()
-            .filter(|j| matches!(j.status, JobStatus::Queued | JobStatus::Uploading))
-            .map(|j| j.size_bytes)
-            .sum();
-        queued.saturating_add(self.in_flight_bytes.load(Ordering::Relaxed))
+    /// Lock-free O(1) snapshot of active queued/uploading + currently streaming spool bytes.
+    fn current_spool_bytes(&self) -> u64 {
+        self.active_spool_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(self.in_flight_bytes.load(Ordering::Relaxed))
     }
 
     /// Snapshot of current local LRU cache usage `(entries, total_bytes)`.
@@ -1337,6 +1427,8 @@ impl DaemonState {
                 format!("persist failed: {e}"),
             ));
         }
+        self.active_spool_bytes
+            .fetch_add(size_bytes, Ordering::Relaxed);
         self.jobs.write().await.insert(job_id.clone(), rec);
         self.queue.push(priority, job_id.clone());
 
@@ -1380,7 +1472,7 @@ impl DaemonState {
             ));
         }
 
-        let current_bytes = self.current_spool_bytes().await;
+        let current_bytes = self.current_spool_bytes();
         if current_bytes.saturating_add(meta.len()) > self.config.max_local_spool_bytes {
             return Err((
                 StatusCode::INSUFFICIENT_STORAGE,
@@ -1436,7 +1528,7 @@ impl DaemonState {
             validate_artifact_key(raw_key).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
 
         if let Some(sz) = declared_size {
-            let current_bytes = self.current_spool_bytes().await;
+            let current_bytes = self.current_spool_bytes();
             if current_bytes.saturating_add(sz) > self.config.max_local_spool_bytes {
                 return Err((
                     StatusCode::INSUFFICIENT_STORAGE,
@@ -1476,7 +1568,7 @@ impl DaemonState {
             };
             if let Some(chunk) = frame.data_ref() {
                 let chunk_len = chunk.len() as u64;
-                let current_bytes = self.current_spool_bytes().await;
+                let current_bytes = self.current_spool_bytes();
                 if current_bytes.saturating_add(chunk_len) > self.config.max_local_spool_bytes {
                     drop(file);
                     return Err((
@@ -1695,36 +1787,27 @@ pub fn build_peer_router(state: DaemonState) -> Router {
 }
 
 async fn handle_daemon_healthz(State(state): State<DaemonState>) -> impl IntoResponse {
-    let map = state.jobs.read().await;
-    let queued = map
-        .values()
-        .filter(|j| j.status == JobStatus::Queued)
-        .count();
-    let uploading = map
-        .values()
-        .filter(|j| j.status == JobStatus::Uploading)
-        .count();
-    let completed = map
-        .values()
-        .filter(|j| j.status == JobStatus::Completed)
-        .count();
-    let failed = map
-        .values()
-        .filter(|j| j.status == JobStatus::Failed)
-        .count();
-    let local_spool_bytes: u64 = map
-        .values()
-        .filter(|j| matches!(j.status, JobStatus::Queued | JobStatus::Uploading))
-        .map(|j| j.size_bytes)
-        .sum();
+    let (queued, uploading) = {
+        let map = state.jobs.read().await;
+        let queued = map
+            .values()
+            .filter(|j| j.status == JobStatus::Queued)
+            .count();
+        let uploading = map
+            .values()
+            .filter(|j| j.status == JobStatus::Uploading)
+            .count();
+        (queued, uploading)
+    };
+    let local_spool_bytes = state.active_spool_bytes.load(Ordering::Relaxed);
     let (local_cache_entries, local_cache_bytes) = state.local_cache_stats().await;
     let m = &state.metrics;
     Json(serde_json::json!({
         "status": "ok",
         "queued": queued,
         "uploading": uploading,
-        "completed": completed,
-        "failed": failed,
+        "completed": m.completed_jobs.load(Ordering::Relaxed),
+        "failed": m.failed_jobs.load(Ordering::Relaxed),
         "local_spool_bytes": local_spool_bytes,
         "local_cache_entries": local_cache_entries,
         "local_cache_bytes": local_cache_bytes,
@@ -2056,5 +2139,87 @@ async fn handle_daemon_status(
             Json(serde_json::json!({ "error": "job not found" })),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_job(id: &str, status: JobStatus, updated_at: DateTime<Utc>) -> JobRecord {
+        JobRecord {
+            job_id: id.to_string(),
+            key: format!("soldr/1/1/{id}.bin"),
+            blob_path: PathBuf::from(format!("/tmp/{id}.blob")),
+            size_bytes: 1024,
+            sha256: "0".repeat(64),
+            content_type: "application/octet-stream".to_string(),
+            ttl_secs: None,
+            upload_id: None,
+            status,
+            priority: UploadPriority::Normal,
+            upload_mode: None,
+            attempts: 1,
+            last_error: None,
+            created_at: updated_at,
+            updated_at,
+        }
+    }
+
+    #[test]
+    fn prune_terminal_jobs_enforces_age_and_cap_without_evicting_active() {
+        let now = Utc::now();
+        let mut map = HashMap::new();
+        // Active jobs must NEVER be pruned regardless of age or cap.
+        map.insert(
+            "active-queued".into(),
+            make_job(
+                "active-queued",
+                JobStatus::Queued,
+                now - chrono::Duration::hours(48),
+            ),
+        );
+        map.insert(
+            "active-uploading".into(),
+            make_job(
+                "active-uploading",
+                JobStatus::Uploading,
+                now - chrono::Duration::hours(48),
+            ),
+        );
+        // Old expired terminal job (> 24h).
+        map.insert(
+            "old-completed".into(),
+            make_job(
+                "old-completed",
+                JobStatus::Completed,
+                now - chrono::Duration::hours(25),
+            ),
+        );
+        // 5 recent terminal jobs; with cap=3, oldest 2 must be evicted.
+        for i in 0..5i64 {
+            let status = if i % 2 == 0 {
+                JobStatus::Completed
+            } else {
+                JobStatus::Failed
+            };
+            let id = format!("recent-{i}");
+            map.insert(
+                id.clone(),
+                make_job(&id, status, now - chrono::Duration::seconds(50 - i * 10)),
+            );
+        }
+
+        let removed = prune_terminal_jobs(&mut map, 3, Duration::from_secs(24 * 3600), now);
+        assert_eq!(removed, 3); // old-completed + recent-0 + recent-1
+        assert!(map.contains_key("active-queued"));
+        assert!(map.contains_key("active-uploading"));
+        assert!(!map.contains_key("old-completed"));
+        assert!(!map.contains_key("recent-0"));
+        assert!(!map.contains_key("recent-1"));
+        assert!(map.contains_key("recent-2"));
+        assert!(map.contains_key("recent-3"));
+        assert!(map.contains_key("recent-4"));
+        assert_eq!(map.len(), 5);
     }
 }

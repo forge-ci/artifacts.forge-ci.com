@@ -36,6 +36,15 @@ pub const MIN_ZSTD_LEVEL: i32 = 1;
 /// Maximum Zstandard compression level supported by `--compress-level`.
 pub const MAX_ZSTD_LEVEL: i32 = 19;
 
+/// Default maximum attempts for presigned R2 GET downloads on transient errors (`429`/`5xx`/transport).
+pub const DEFAULT_R2_GET_MAX_ATTEMPTS: usize = 5;
+
+/// Default initial exponential backoff delay for presigned R2 GET retries (`250ms` -> `4s`).
+pub const DEFAULT_R2_GET_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+
+/// Default maximum exponential backoff delay for presigned R2 GET retries (`4s`).
+pub const DEFAULT_R2_GET_MAX_BACKOFF: Duration = Duration::from_secs(4);
+
 /// File extensions that are already compressed and should be bypassed by `CompressionMode::Auto`.
 const COMPRESSED_EXTENSIONS: &[&str] = &[
     "zst", "zstd", "gz", "tgz", "xz", "txz", "bz2", "tbz2", "lz4", "lzma", "br", "7z", "zip",
@@ -311,6 +320,7 @@ pub struct ArtifactClient {
     /// Fast-fail client (500ms connect timeout) for probing local runner daemon / LAN peer cache.
     local_http: Client,
     chunk_upload_opts: ChunkedUploadOptions,
+    r2_get_initial_backoff: Duration,
 }
 
 impl ArtifactClient {
@@ -338,12 +348,94 @@ impl ArtifactClient {
             r2_http,
             local_http,
             chunk_upload_opts: ChunkedUploadOptions::default(),
+            r2_get_initial_backoff: DEFAULT_R2_GET_INITIAL_BACKOFF,
         })
     }
 
     pub fn with_chunk_upload_options(mut self, opts: ChunkedUploadOptions) -> Self {
         self.chunk_upload_opts = opts;
         self
+    }
+
+    /// Override the initial exponential backoff delay for presigned R2 GET retries
+    /// (useful for keeping unit/integration tests fast while preserving 250ms–4s in production).
+    pub fn with_r2_get_retry_backoff(mut self, initial_backoff: Duration) -> Self {
+        self.r2_get_initial_backoff = initial_backoff;
+        self
+    }
+
+    /// Perform a presigned R2 `GET` with exponential backoff (`250ms`–`4s` by default) on
+    /// transient transport errors and HTTP `429`/`500`/`502`/`503`/`504`, failing fast on
+    /// non-retryable `4xx` (`400`/`401`/`403`/`404`).
+    pub async fn r2_get_with_retry(
+        &self,
+        url: &str,
+        max_attempts: usize,
+    ) -> Result<reqwest::Response, ClientError> {
+        self.r2_get_with_retry_backoff(
+            url,
+            max_attempts,
+            self.r2_get_initial_backoff,
+            DEFAULT_R2_GET_MAX_BACKOFF,
+        )
+        .await
+    }
+
+    /// Perform a presigned R2 `GET` with explicit `initial_backoff` and `max_backoff` bounds.
+    pub async fn r2_get_with_retry_backoff(
+        &self,
+        url: &str,
+        max_attempts: usize,
+        initial_backoff: Duration,
+        max_backoff: Duration,
+    ) -> Result<reqwest::Response, ClientError> {
+        let attempts = max_attempts.max(1);
+        let cap = max_backoff.max(initial_backoff);
+        let mut backoff = initial_backoff;
+
+        for attempt in 1..=attempts {
+            match self.r2_http.get(url).send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_success() {
+                        return Ok(resp);
+                    }
+                    let body = resp.text().await.unwrap_or_default();
+                    if is_retryable_r2_get_status(status) && attempt < attempts {
+                        warn!(
+                            attempt,
+                            max_attempts = attempts,
+                            status = status.as_u16(),
+                            backoff_ms = backoff.as_millis() as u64,
+                            "presigned R2 GET returned transient status; retrying"
+                        );
+                        tokio::time::sleep(backoff).await;
+                        backoff = backoff.saturating_mul(2).min(cap);
+                        continue;
+                    }
+                    return Err(ClientError::ServerStatus {
+                        status: status.as_u16(),
+                        body,
+                    });
+                }
+                Err(err) => {
+                    if attempt < attempts {
+                        warn!(
+                            attempt,
+                            max_attempts = attempts,
+                            error = %err,
+                            backoff_ms = backoff.as_millis() as u64,
+                            "presigned R2 GET transport error; retrying"
+                        );
+                        tokio::time::sleep(backoff).await;
+                        backoff = backoff.saturating_mul(2).min(cap);
+                        continue;
+                    }
+                    return Err(ClientError::Http(err.to_string()));
+                }
+            }
+        }
+        unreachable!("retry loop returns on final attempt")
     }
 
     /// Hand off a single file to the local runner uploader daemon by streaming its body over HTTP
@@ -949,19 +1041,8 @@ impl ArtifactClient {
                     "streaming extract directly from presigned R2 URL (zero temp tar)"
                 );
                 let resp = self
-                    .r2_http
-                    .get(&url)
-                    .send()
-                    .await
-                    .map_err(|e| ClientError::Http(e.to_string()))?;
-                let status = resp.status();
-                if !status.is_success() {
-                    let body = resp.text().await.unwrap_or_default();
-                    return Err(ClientError::ServerStatus {
-                        status: status.as_u16(),
-                        body,
-                    });
-                }
+                    .r2_get_with_retry(&url, DEFAULT_R2_GET_MAX_ATTEMPTS)
+                    .await?;
                 let expected = opts.expected_sha256.or(sha256);
                 let (written, actual_sha) = self
                     .stream_response_extract_verified(resp, dest_dir, expected)
@@ -1022,19 +1103,8 @@ impl ArtifactClient {
                     {
                         let loc = loc.to_string();
                         let r2_resp = self
-                            .r2_http
-                            .get(&loc)
-                            .send()
-                            .await
-                            .map_err(|e| ClientError::Http(e.to_string()))?;
-                        let r2_st = r2_resp.status();
-                        if !r2_st.is_success() {
-                            let body = r2_resp.text().await.unwrap_or_default();
-                            return Err(ClientError::ServerStatus {
-                                status: r2_st.as_u16(),
-                                body,
-                            });
-                        }
+                            .r2_get_with_retry(&loc, DEFAULT_R2_GET_MAX_ATTEMPTS)
+                            .await?;
                         let expected = match opts.expected_sha256.or(sha256) {
                             Some(s) => Some(s),
                             None => self.head_sha256(key).await,
@@ -1208,25 +1278,28 @@ impl ArtifactClient {
         part_path: &Path,
         use_auth: bool,
     ) -> Result<(u64, String), ClientError> {
-        let client = if use_auth { &self.http } else { &self.r2_http };
-        let mut req = client.get(url);
-        if use_auth {
+        let resp = if use_auth {
+            let mut req = self.http.get(url);
             if let Some(ref tok) = self.token {
                 req = req.bearer_auth(tok);
             }
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| ClientError::Http(e.to_string()))?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(ClientError::ServerStatus {
-                status: status.as_u16(),
-                body,
-            });
-        }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| ClientError::Http(e.to_string()))?;
+            let status = resp.status();
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                return Err(ClientError::ServerStatus {
+                    status: status.as_u16(),
+                    body,
+                });
+            }
+            resp
+        } else {
+            self.r2_get_with_retry(url, DEFAULT_R2_GET_MAX_ATTEMPTS)
+                .await?
+        };
         write_response_to_file(resp, part_path).await
     }
 
@@ -1381,6 +1454,17 @@ impl ArtifactClient {
             .await
             .map_err(|e| ClientError::Http(e.to_string()))
     }
+}
+
+fn is_retryable_r2_get_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
 }
 
 async fn write_response_to_file(
@@ -2452,5 +2536,32 @@ mod tests {
         assert!(n_tar.starts_with(".foo.tar.forge-part-"));
         assert!(n_bin.starts_with(".foo.bin.forge-part-"));
         assert!(n_noext.starts_with(".soldr.forge-part-"));
+    }
+
+    #[test]
+    fn r2_get_retry_status_classification_matches_transient_vs_fatal() {
+        for retryable in [
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::GATEWAY_TIMEOUT,
+        ] {
+            assert!(
+                is_retryable_r2_get_status(retryable),
+                "expected {retryable} to be retryable"
+            );
+        }
+        for fatal in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+        ] {
+            assert!(
+                !is_retryable_r2_get_status(fatal),
+                "expected {fatal} to fail fast"
+            );
+        }
     }
 }

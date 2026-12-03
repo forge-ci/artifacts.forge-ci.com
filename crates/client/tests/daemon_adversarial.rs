@@ -4239,3 +4239,282 @@ async fn daemon_22_concurrent_fetch_same_stem_unique_part_files_and_raii_cleanup
     entries.sort();
     assert_eq!(entries, vec!["foo.bin".to_string(), "foo.tar".to_string()]);
 }
+
+/// 23. Issue #19: Transient Cloudflare R2 HTTP 500s on presigned GET downloads are retried with
+///     exponential backoff across ALL 4 R2 GET call sites (`fetch` and `fetch_extract`, both
+///     `RedirectR2` and `StreamLease` 302 redirect-to-R2), while non-retryable 4xx (`403`) fail fast.
+#[tokio::test]
+async fn daemon_23_presigned_r2_get_transient_500_retries_on_fetch_and_extract() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = TempDir::new().unwrap();
+
+    // Build a real tar archive containing a binary file so both `fetch` and `fetch_extract` can verify it.
+    let src_dir = tmp.path().join("src");
+    std::fs::create_dir_all(src_dir.join("bin")).unwrap();
+    let bin_bytes = vec![0x5Au8; 64 * 1024];
+    std::fs::write(src_dir.join("bin/tool"), &bin_bytes).unwrap();
+    let tar_path = tmp.path().join("bundle.tar");
+    pack_paths_to_tar(Some(&src_dir), &[src_dir.join("bin")], &tar_path).unwrap();
+    let tar_bytes = Arc::new(std::fs::read(&tar_path).unwrap());
+    let tar_sha = hex::encode(Sha256::digest(tar_bytes.as_slice()));
+
+    // Mock presigned R2 endpoint that injects `fail_next_500s` consecutive HTTP 500 responses before 200 OK,
+    // plus a `/forbidden` route returning 403 to prove non-retryable 4xx fails fast in 1 attempt!
+    let fail_next_500s = Arc::new(AtomicUsize::new(0));
+    let get_attempts = Arc::new(AtomicUsize::new(0));
+    let forbidden_attempts = Arc::new(AtomicUsize::new(0));
+
+    let r2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let r2_addr = r2_listener.local_addr().unwrap();
+    let r2_base = format!("http://{r2_addr}/forge-ci-artifacts");
+    let store = Arc::new(InMemoryObjectStore::new(r2_base.clone()));
+    store.insert_raw(
+        "soldr/1900/1/bundle.tar",
+        (*tar_bytes).clone(),
+        tar_sha.clone(),
+        chrono::Utc::now(),
+        chrono::Utc::now() + chrono::Duration::hours(1),
+    );
+
+    let s_get = store.clone();
+    let f500 = fail_next_500s.clone();
+    let g_cnt = get_attempts.clone();
+    let forb_cnt = forbidden_attempts.clone();
+    let r2_router = Router::new()
+        .route(
+            "/forge-ci-artifacts/forbidden",
+            get(move || {
+                let c = forb_cnt.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::FORBIDDEN, "AccessDenied")
+                }
+            }),
+        )
+        .route(
+            "/forge-ci-artifacts/{*key}",
+            get(move |AxumPath(k): AxumPath<String>| {
+                let st = s_get.clone();
+                let fail = f500.clone();
+                let cnt = g_cnt.clone();
+                async move {
+                    cnt.fetch_add(1, Ordering::SeqCst);
+                    loop {
+                        let rem = fail.load(Ordering::SeqCst);
+                        if rem == 0 {
+                            break;
+                        }
+                        if fail
+                            .compare_exchange_weak(rem, rem - 1, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                        {
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                b"InternalError: We encountered an internal error. Please try again."
+                                    .to_vec(),
+                            );
+                        }
+                    }
+                    match st.get_bytes(&k) {
+                        Some(b) => (StatusCode::OK, b),
+                        None => (StatusCode::NOT_FOUND, Vec::new()),
+                    }
+                }
+            }),
+        );
+    tokio::spawn(async move {
+        let _ = axum::serve(r2_listener, r2_router).await;
+    });
+
+    // Real `forge_artifacts_server` for `LeaseResponse::RedirectR2` tests.
+    let registry = Arc::new(
+        ArtifactRegistry::new(
+            RegistryConfig {
+                spool_dir: tmp.path().join("server-spool"),
+                ..Default::default()
+            },
+            store.clone(),
+        )
+        .await
+        .unwrap(),
+    );
+    let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = srv_listener.local_addr().unwrap();
+    let srv_url = format!("http://{srv_addr}");
+    tokio::spawn(async move {
+        let _ = serve_on_listener(
+            srv_listener,
+            AppState {
+                registry,
+                auth: Arc::new(AuthConfig::from_raw_tokens(
+                    vec!["up-secret".into()],
+                    vec!["dl-secret".into()],
+                    vec![],
+                )),
+                janitor: JanitorConfig::default(),
+            },
+        )
+        .await;
+    });
+
+    let dl_client = ArtifactClient::new(&srv_url, Some("dl-secret".into()))
+        .unwrap()
+        .with_r2_get_retry_backoff(Duration::from_millis(15));
+    let key = "soldr/1900/1/bundle.tar";
+
+    // 1. `fetch()` via `RedirectR2`: 2 consecutive HTTP 500s followed by 200 OK -> succeeds!
+    fail_next_500s.store(2, Ordering::SeqCst);
+    get_attempts.store(0, Ordering::SeqCst);
+    let out_fetch = tmp.path().join("fetched-redirect.tar");
+    let res_fetch = dl_client
+        .fetch(
+            key,
+            &out_fetch,
+            FetchOptions {
+                expected_sha256: Some(tar_sha.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_fetch.mode, "r2_direct");
+    assert_eq!(res_fetch.sha256, tar_sha);
+    assert_eq!(std::fs::read(&out_fetch).unwrap(), *tar_bytes);
+    assert_eq!(
+        get_attempts.load(Ordering::SeqCst),
+        3,
+        "expected 2 HTTP 500 retries + 1 HTTP 200 success"
+    );
+
+    // 2. `fetch_extract()` via `RedirectR2`: 2 consecutive HTTP 500s followed by 200 OK -> succeeds!
+    fail_next_500s.store(2, Ordering::SeqCst);
+    get_attempts.store(0, Ordering::SeqCst);
+    let out_extract = tmp.path().join("extracted-redirect");
+    let res_extract = dl_client
+        .fetch_extract(
+            key,
+            &out_extract,
+            FetchOptions {
+                expected_sha256: Some(tar_sha.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_extract.mode, "r2_direct");
+    assert_eq!(res_extract.sha256, tar_sha);
+    assert_eq!(
+        std::fs::read(out_extract.join("bin/tool")).unwrap(),
+        bin_bytes
+    );
+    assert_eq!(get_attempts.load(Ordering::SeqCst), 3);
+
+    // 3 & 4. `StreamLease` 302 redirect-to-R2 branches for BOTH `fetch()` and `fetch_extract()`!
+    let r2_presigned_target = format!("{r2_base}/{key}?presigned=1");
+    let sha_for_lease = tar_sha.clone();
+    let loc_for_stream = r2_presigned_target.clone();
+    let redirect_srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirect_srv_addr = redirect_srv_listener.local_addr().unwrap();
+    let redirect_srv_url = format!("http://{redirect_srv_addr}");
+    let redirect_router = Router::new()
+        .route(
+            "/v1/lease/{*key}",
+            axum::routing::post(move |AxumPath(k): AxumPath<String>| {
+                let sha = sha_for_lease.clone();
+                async move {
+                    axum::Json(forge_artifacts_core::LeaseResponse::StreamLease {
+                        key: k.clone(),
+                        lease_id: "lease-302".into(),
+                        stream_url: format!("/v1/stream/{k}?lease=lease-302"),
+                        state: forge_artifacts_core::ArtifactPhase::Committing,
+                        written_bytes: 0,
+                        expected_bytes: None,
+                        sha256: Some(sha),
+                        lease_ttl_secs: 60,
+                    })
+                }
+            }),
+        )
+        .route(
+            "/v1/stream/{*key}",
+            get(move || {
+                let loc = loc_for_stream.clone();
+                async move {
+                    axum::response::Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header(axum::http::header::LOCATION, loc)
+                        .body(axum::body::Body::empty())
+                        .unwrap()
+                }
+            }),
+        );
+    tokio::spawn(async move {
+        let _ = axum::serve(redirect_srv_listener, redirect_router).await;
+    });
+
+    let stream_dl_client = ArtifactClient::new(&redirect_srv_url, Some("dl-secret".into()))
+        .unwrap()
+        .with_r2_get_retry_backoff(Duration::from_millis(15));
+
+    // 3. `fetch()` via `StreamLease` 302 redirect -> R2 returns 2x 500 then 200 OK!
+    fail_next_500s.store(2, Ordering::SeqCst);
+    get_attempts.store(0, Ordering::SeqCst);
+    let out_stream_fetch = tmp.path().join("fetched-stream-302.tar");
+    let res_sf = stream_dl_client
+        .fetch(
+            key,
+            &out_stream_fetch,
+            FetchOptions {
+                expected_sha256: Some(tar_sha.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_sf.sha256, tar_sha);
+    assert_eq!(std::fs::read(&out_stream_fetch).unwrap(), *tar_bytes);
+    assert_eq!(get_attempts.load(Ordering::SeqCst), 3);
+
+    // 4. `fetch_extract()` via `StreamLease` 302 redirect -> R2 returns 2x 500 then 200 OK!
+    fail_next_500s.store(2, Ordering::SeqCst);
+    get_attempts.store(0, Ordering::SeqCst);
+    let out_stream_extract = tmp.path().join("extracted-stream-302");
+    let res_se = stream_dl_client
+        .fetch_extract(
+            key,
+            &out_stream_extract,
+            FetchOptions {
+                expected_sha256: Some(tar_sha.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_se.sha256, tar_sha);
+    assert_eq!(
+        std::fs::read(out_stream_extract.join("bin/tool")).unwrap(),
+        bin_bytes
+    );
+    assert_eq!(get_attempts.load(Ordering::SeqCst), 3);
+
+    // 5. Non-retryable 4xx (`403 Forbidden`) MUST fail fast on the very first attempt!
+    let err = dl_client
+        .r2_get_with_retry_backoff(
+            &format!("{r2_base}/forbidden"),
+            5,
+            Duration::from_millis(15),
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ClientError::ServerStatus { status: 403, .. }),
+        "expected ServerStatus 403, got {err:?}"
+    );
+    assert_eq!(
+        forbidden_attempts.load(Ordering::SeqCst),
+        1,
+        "non-retryable 403 must fail fast without retrying"
+    );
+}

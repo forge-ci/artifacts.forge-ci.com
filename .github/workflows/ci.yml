@@ -4,18 +4,97 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  merge_group:
+    types: [checks_requested]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  check-and-test:
-    runs-on: ubuntu-latest
+  verify:
+    name: Verify attestation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      attested: ${{ steps.verify.outputs.attested }}
+      trusted: ${{ steps.verify.outputs.trusted }}
+      skip_lint: ${{ steps.verify.outputs.skip_lint }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
-      - name: Format check
-        run: cargo fmt --all -- --check
-      - name: Clippy (-D warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+          fetch-depth: 0
+      - name: Verify client-optional lint attestation
+        id: verify
+        run: |
+          git init "$RUNNER_TEMP/ci-lint"
+          git -C "$RUNNER_TEMP/ci-lint" fetch --depth 1 https://github.com/forge-ci/ci.yml.git f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
+          git -C "$RUNNER_TEMP/ci-lint" checkout --detach FETCH_HEAD
+          PYTHONPATH="$RUNNER_TEMP/ci-lint" python3 -m ci_lint local-gate verify --repo . --trust --github-output
+
+  pool-lint:
+    name: Select lint runner
+    needs: [verify]
+    if: ${{ !cancelled() && needs.verify.outputs.skip_lint != 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      runs-on: ${{ steps.pool.outputs.runs-on || '["ubuntu-24.04"]' }}
+    steps:
+      - name: Select Dell or hosted runner
+        id: pool
+        continue-on-error: true
+        uses: forge-ci/ci.yml/actions/pool-select@f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
+        with:
+          labels: '["self-hosted","forge-pool","linux","x64"]'
+          lease-job: lint
+          fallback: '["ubuntu-24.04"]'
+
+  pool-test:
+    name: Select test runner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      runs-on: ${{ steps.pool.outputs.runs-on || '["ubuntu-24.04"]' }}
+    steps:
+      - name: Select Dell or hosted runner
+        id: pool
+        continue-on-error: true
+        uses: forge-ci/ci.yml/actions/pool-select@f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
+        with:
+          labels: '["self-hosted","forge-pool","linux","x64"]'
+          lease-job: test
+          fallback: '["ubuntu-24.04"]'
+
+  lint:
+    name: Lint
+    needs: [verify, pool-lint]
+    if: ${{ !cancelled() && needs.verify.outputs.skip_lint != 'true' }}
+    runs-on: ${{ fromJSON(needs.pool-lint.outputs.runs-on) }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: forge-ci/setup-soldr@v0
+      - name: Soldr lint
+        run: soldr lint --check
+
+  test:
+    name: Test
+    needs: [pool-test]
+    runs-on: ${{ fromJSON(needs.pool-test.outputs.runs-on) }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: forge-ci/setup-soldr@v0
       - name: Unit & Adversarial Tests
-        run: cargo test --workspace --all-targets
+        run: soldr cargo test --workspace --all-targets

@@ -20,7 +20,7 @@ use uuid::Uuid;
 use crate::chunked::{
     upload_file_with_mode, ChunkedUploadOptions, ChunkedUploadRequest, UploadOutcome,
 };
-use crate::daemon::{HandoffResponse, UploadPriority};
+use crate::daemon::{HandoffResponse, JobRecord, JobStatus, UploadPriority};
 
 const TAR_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -113,6 +113,8 @@ pub enum ClientError {
     Io(#[from] std::io::Error),
     #[error("invalid path: {0}")]
     InvalidPath(String),
+    #[error("handoff job {job_id} was not committed to the artifact cache: {reason}")]
+    HandoffNotCommitted { job_id: String, reason: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -436,6 +438,77 @@ impl ArtifactClient {
             }
         }
         unreachable!("retry loop returns on final attempt")
+    }
+
+    /// Block until a daemon handoff job is durably committed to the artifact cache.
+    ///
+    /// Polls `GET {daemon_url}/status/{job_id}` until the job is `completed` (the server has
+    /// completed the multipart upload, verified the object and marked it `Ready`). Returns
+    /// [`ClientError::HandoffNotCommitted`] when the job is `failed`, unknown to the daemon, or
+    /// still pending when `timeout` elapses, so callers can take their fallback path instead of
+    /// reporting an artifact that consumers will never find. Transient errors talking to the
+    /// daemon (for example a restart) are tolerated until the deadline.
+    pub async fn wait_for_daemon_commit(
+        &self,
+        daemon_url: &str,
+        job_id: &str,
+        timeout: Duration,
+    ) -> Result<JobRecord, ClientError> {
+        let endpoint = format!("{}/status/{}", daemon_url.trim_end_matches('/'), job_id);
+        let deadline = Instant::now() + timeout;
+        let mut poll = Duration::from_millis(250);
+        let mut last_seen: String;
+        loop {
+            match self
+                .r2_http
+                .get(&endpoint)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => match resp.json::<JobRecord>().await {
+                    Ok(rec) => match rec.status {
+                        JobStatus::Completed => return Ok(rec),
+                        JobStatus::Failed => {
+                            return Err(ClientError::HandoffNotCommitted {
+                                job_id: job_id.to_string(),
+                                reason: format!(
+                                    "upload failed after {} attempt(s): {}",
+                                    rec.attempts,
+                                    rec.last_error.as_deref().unwrap_or("unknown error")
+                                ),
+                            });
+                        }
+                        JobStatus::Queued | JobStatus::Uploading => {
+                            last_seen = format!(
+                                "job still {:?} after {} attempt(s); last error: {}",
+                                rec.status,
+                                rec.attempts,
+                                rec.last_error.as_deref().unwrap_or("none")
+                            );
+                        }
+                    },
+                    Err(e) => last_seen = format!("invalid daemon status response: {e}"),
+                },
+                Ok(resp) if resp.status() == StatusCode::NOT_FOUND => {
+                    return Err(ClientError::HandoffNotCommitted {
+                        job_id: job_id.to_string(),
+                        reason: "uploader daemon no longer knows this job".to_string(),
+                    });
+                }
+                Ok(resp) => last_seen = format!("daemon status HTTP {}", resp.status()),
+                Err(e) => last_seen = format!("daemon status request failed: {e}"),
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(ClientError::HandoffNotCommitted {
+                    job_id: job_id.to_string(),
+                    reason: format!("not committed within {}s ({last_seen})", timeout.as_secs()),
+                });
+            }
+            tokio::time::sleep(poll.min(deadline - now)).await;
+            poll = (poll * 2).min(Duration::from_secs(5));
+        }
     }
 
     /// Hand off a single file to the local runner uploader daemon by streaming its body over HTTP

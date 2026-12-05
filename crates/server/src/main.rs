@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use forge_artifacts_core::{
     ArtifactRegistry, AuthConfig, JanitorConfig, ObjectStore, OidcConfig, OidcExchange, R2Config,
-    R2ObjectStore, RegistryConfig, DEFAULT_MAX_GLOBAL_R2_PARTS, DEFAULT_MAX_TERMINAL_ENTRIES,
-    DEFAULT_RSS_WARN_BYTES, DEFAULT_TERMINAL_METADATA_RETENTION_SECS,
+    R2ObjectStore, RegistryConfig, DEFAULT_DIRECT_R2_SESSION_TIMEOUT_SECS,
+    DEFAULT_MAX_GLOBAL_R2_PARTS, DEFAULT_MAX_TERMINAL_ENTRIES, DEFAULT_RSS_WARN_BYTES,
+    DEFAULT_TERMINAL_METADATA_RETENTION_SECS,
 };
 use forge_artifacts_server::{build_router, spawn_background_janitor, AppState};
 use tracing::info;
@@ -77,6 +78,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_terminal_entries: env_u64("MAX_TERMINAL_ENTRIES", DEFAULT_MAX_TERMINAL_ENTRIES as u64)
             as usize,
         rss_warn_bytes: env_u64("RSS_WARN_BYTES", DEFAULT_RSS_WARN_BYTES),
+        direct_r2_session_timeout: Duration::from_secs(env_u64(
+            "DIRECT_R2_SESSION_TIMEOUT_SECS",
+            DEFAULT_DIRECT_R2_SESSION_TIMEOUT_SECS,
+        )),
     };
 
     let janitor_cfg = JanitorConfig {

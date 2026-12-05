@@ -97,7 +97,23 @@ pub async fn run_janitor_sweep(
                         format!("pending registration timed out after {}s", idle.as_secs()),
                     ));
                 }
-                ArtifactPhase::Uploading if idle >= registry.config.upload_stall_timeout => {
+                // Direct-to-R2 sessions get no server traffic between init and complete (the
+                // parts go straight to R2), so `last_activity` stays at the init time. Reaping
+                // them on `upload_stall_timeout` aborted live multipart uploads (NoSuchUpload).
+                ArtifactPhase::Uploading
+                    if st.is_direct_r2 && idle >= registry.config.direct_r2_session_timeout =>
+                {
+                    fail_reason = Some((
+                        "uploading",
+                        format!(
+                            "direct-to-R2 session not completed within {}s",
+                            idle.as_secs()
+                        ),
+                    ));
+                }
+                ArtifactPhase::Uploading
+                    if !st.is_direct_r2 && idle >= registry.config.upload_stall_timeout =>
+                {
                     fail_reason = Some((
                         "uploading",
                         format!("upload stalled with no bytes for {}s", idle.as_secs()),

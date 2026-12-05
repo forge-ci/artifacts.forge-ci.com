@@ -255,7 +255,18 @@ pub struct RegistryConfig {
     pub max_terminal_entries: usize,
     /// Process RSS warning threshold in bytes for SLO alerts (default 384 MiB).
     pub rss_warn_bytes: u64,
+    /// Lifetime of a direct-to-R2 presigned multipart session (default 1 h).
+    ///
+    /// Part bytes go straight from the client to R2, so the server sees no traffic between
+    /// `init` and `complete`. `upload_stall_timeout` must therefore not apply to these
+    /// sessions: it made the janitor abort live multipart uploads mid-flight (`NoSuchUpload`
+    /// on part PUTs). Presigned part URLs are signed for at least this long, and the janitor
+    /// reaps a direct-to-R2 session (aborting its multipart upload) only after this long.
+    pub direct_r2_session_timeout: Duration,
 }
+
+/// Default lifetime of a direct-to-R2 presigned multipart session (1 h).
+pub const DEFAULT_DIRECT_R2_SESSION_TIMEOUT_SECS: u64 = 3600;
 
 impl Default for RegistryConfig {
     fn default() -> Self {
@@ -281,6 +292,7 @@ impl Default for RegistryConfig {
             ),
             max_terminal_entries: DEFAULT_MAX_TERMINAL_ENTRIES,
             rss_warn_bytes: DEFAULT_RSS_WARN_BYTES,
+            direct_r2_session_timeout: Duration::from_secs(DEFAULT_DIRECT_R2_SESSION_TIMEOUT_SECS),
         }
     }
 }
@@ -2526,6 +2538,24 @@ impl ArtifactRegistry {
             .content_type
             .unwrap_or_else(|| "application/octet-stream".to_string());
 
+        // Clean restart: the uploader that owns a live direct-to-R2 session (it presents that
+        // session's `upload_id`) lost its multipart upload (`NoSuchUpload`, expired part URL).
+        // Fail the old session and abort its R2 multipart upload so a brand-new one is created
+        // below and every part is re-sent; a stale UploadId is never resumed.
+        if let Some(restart_uid) = req
+            .restart_upload_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.fail_live_direct_r2_session(
+                &key,
+                restart_uid,
+                "direct-to-R2 session restarted by its uploader",
+            )
+            .await;
+        }
+
         // Check existing entry state & active stream_lease waiters.
         let (existing_pending_uid, existing_pending_expires_at) = {
             let map = self.entries.read().await;
@@ -2602,7 +2632,9 @@ impl ArtifactRegistry {
                 &key,
                 &r2_upload_id,
                 part_number,
-                self.config.presign_ttl_secs,
+                self.config
+                    .presign_ttl_secs
+                    .max(self.config.direct_r2_session_timeout.as_secs()),
             ) {
                 Ok(u) => u,
                 Err(e) => {
@@ -2740,6 +2772,51 @@ impl ArtifactRegistry {
             parts,
             expires_at: expires_at.to_rfc3339(),
         })
+    }
+
+    /// Fail the live direct-to-R2 session for `key` whose `upload_id` matches, aborting its R2
+    /// multipart upload. Returns `true` if such a session existed. Sessions in any other phase
+    /// (committing, ready, relay uploads) and other uploaders' sessions are left untouched.
+    async fn fail_live_direct_r2_session(&self, key: &str, upload_id: &str, reason: &str) -> bool {
+        let live = {
+            let map = self.entries.read().await;
+            map.get(key)
+                .filter(|existing| {
+                    let st = existing.state.lock().unwrap_or_else(|e| e.into_inner());
+                    matches!(st.phase, ArtifactPhase::Uploading)
+                        && st.is_direct_r2
+                        && st.upload_id == upload_id
+                })
+                .cloned()
+        };
+        let Some(old) = live else {
+            return false;
+        };
+        warn!(
+            key,
+            upload_id, reason, "failing direct-to-R2 session and aborting its multipart upload"
+        );
+        old.mark_failed_and_abort(reason.to_string()).await;
+        true
+    }
+
+    /// Abort a direct-to-R2 session at its uploader's request
+    /// (`POST /v1/direct-r2/abort/{key}`), so a later `init` starts cleanly instead of
+    /// answering 409 Conflict until the janitor reaps the dead session.
+    pub async fn abort_direct_r2_upload(
+        &self,
+        raw_key: &str,
+        upload_id: &str,
+    ) -> Result<bool, SpoolError> {
+        let key =
+            validate_artifact_key(raw_key).map_err(|e| SpoolError::BadRequest(e.to_string()))?;
+        Ok(self
+            .fail_live_direct_r2_session(
+                &key,
+                upload_id.trim(),
+                "direct-to-R2 session aborted by its uploader",
+            )
+            .await)
     }
 
     fn make_direct_r2_entry(

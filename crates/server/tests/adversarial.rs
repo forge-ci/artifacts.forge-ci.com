@@ -3165,6 +3165,7 @@ async fn adv_26_hybrid_direct_r2_presigned_multipart_and_relay_fallback() {
             sha256: None,
             content_type: None,
             ttl_secs: None,
+            restart_upload_id: None,
         })
         .send()
         .await
@@ -3179,6 +3180,7 @@ async fn adv_26_hybrid_direct_r2_presigned_multipart_and_relay_fallback() {
             sha256: None,
             content_type: None,
             ttl_secs: None,
+            restart_upload_id: None,
         })
         .send()
         .await
@@ -3194,6 +3196,7 @@ async fn adv_26_hybrid_direct_r2_presigned_multipart_and_relay_fallback() {
             sha256: None,
             content_type: None,
             ttl_secs: None,
+            restart_upload_id: None,
         })
         .send()
         .await
@@ -3243,6 +3246,7 @@ async fn adv_26_hybrid_direct_r2_presigned_multipart_and_relay_fallback() {
             sha256: None,
             content_type: None,
             ttl_secs: Some(600),
+            restart_upload_id: None,
         })
         .send()
         .await
@@ -3270,6 +3274,7 @@ async fn adv_26_hybrid_direct_r2_presigned_multipart_and_relay_fallback() {
             sha256: Some(expected_sha.clone()),
             content_type: Some("application/x-tar".into()),
             ttl_secs: Some(600),
+            restart_upload_id: None,
         })
         .send()
         .await
@@ -4024,6 +4029,7 @@ async fn adv_30_per_upload_ttl_and_direct_r2_telemetry_counters() {
             sha256: None,
             content_type: None,
             ttl_secs: None,
+            restart_upload_id: None,
         })
         .send()
         .await
@@ -4059,6 +4065,7 @@ async fn adv_30_per_upload_ttl_and_direct_r2_telemetry_counters() {
             sha256: None,
             content_type: None,
             ttl_secs: None,
+            restart_upload_id: None,
         })
         .send()
         .await
@@ -4085,6 +4092,7 @@ async fn adv_30_per_upload_ttl_and_direct_r2_telemetry_counters() {
             sha256: Some(sha1.clone()),
             content_type: Some("application/x-tar".into()),
             ttl_secs: None,
+            restart_upload_id: None,
         })
         .send()
         .await
@@ -4162,6 +4170,7 @@ async fn adv_30_per_upload_ttl_and_direct_r2_telemetry_counters() {
             sha256: Some(sha2.clone()),
             content_type: None,
             ttl_secs: Some(999_999),
+            restart_upload_id: None,
         })
         .send()
         .await
@@ -4462,6 +4471,7 @@ async fn bench_compare_upload_paths() {
             sha256: Some(sha.clone()),
             content_type: None,
             ttl_secs: Some(600),
+            restart_upload_id: None,
         })
         .send()
         .await

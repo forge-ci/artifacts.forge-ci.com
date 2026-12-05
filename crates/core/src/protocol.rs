@@ -166,6 +166,27 @@ pub struct DirectR2InitRequest {
     pub content_type: Option<String>,
     #[serde(default)]
     pub ttl_secs: Option<u64>,
+    /// `upload_id` of this uploader's previous direct-to-R2 session for the same key, whose R2
+    /// multipart upload was lost (`NoSuchUpload`) or whose part URLs expired. The server aborts
+    /// that session and starts a fresh multipart upload instead of answering 409 Conflict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_upload_id: Option<String>,
+}
+
+/// Body of `POST /v1/direct-r2/abort/{key}`: the uploader gives up on its direct-to-R2
+/// session, so the server fails it and aborts its R2 multipart upload right away instead of
+/// leaving it `Uploading` (and blocking a fresh `init` with 409) until the janitor reaps it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectR2AbortRequest {
+    pub upload_id: String,
+}
+
+/// Response of `POST /v1/direct-r2/abort/{key}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectR2AbortResponse {
+    pub key: String,
+    /// `true` when a live session with this `upload_id` was failed and its multipart aborted.
+    pub aborted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

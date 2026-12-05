@@ -16,9 +16,10 @@ pub use oidc::{
 };
 pub use protocol::{
     validate_artifact_key, validate_artifact_prefix, validate_sha256_hex, ArtifactPhase, ByteRange,
-    DeletePrefixResponse, DirectR2CompleteRequest, DirectR2CompletedPart, DirectR2InitRequest,
-    DirectR2InitResponse, DirectR2PartUrl, LeaseResponse, RegisterRequest, RegisterResponse,
-    SweepRequest, UploadChunkResponse, UploadCompleteResponse, UploadInitRequest,
+    DeletePrefixResponse, DirectR2AbortRequest, DirectR2AbortResponse, DirectR2CompleteRequest,
+    DirectR2CompletedPart, DirectR2InitRequest, DirectR2InitResponse, DirectR2PartUrl,
+    LeaseResponse, RegisterRequest, RegisterResponse, SweepRequest, UploadChunkResponse,
+    UploadCompleteResponse, UploadInitRequest,
 };
 pub use r2::{
     MultipartUploadInfo, ObjectHead, ObjectListItem, ObjectStore, R2Config, R2ObjectStore,
@@ -27,8 +28,8 @@ pub use r2::{
 pub use spool::{
     ArtifactEntry, ArtifactMetricsSnapshot, ArtifactRegistry, ChunkUploadParams, ChunkedWriter,
     RegistryConfig, ResolveOutcome, SpoolByteStream, SpoolError, SpoolLeaseGuard, UploadProgress,
-    UploadSessionGuard, DEFAULT_MAX_GLOBAL_R2_PARTS, DEFAULT_MAX_TERMINAL_ENTRIES,
-    DEFAULT_TERMINAL_METADATA_RETENTION_SECS,
+    UploadSessionGuard, DEFAULT_DIRECT_R2_SESSION_TIMEOUT_SECS, DEFAULT_MAX_GLOBAL_R2_PARTS,
+    DEFAULT_MAX_TERMINAL_ENTRIES, DEFAULT_TERMINAL_METADATA_RETENTION_SECS,
 };
 pub use telemetry::{
     compute_service_alerts, evaluate_alerts, read_process_rss_bytes, statvfs_disk_usage,

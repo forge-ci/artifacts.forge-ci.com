@@ -2519,6 +2519,23 @@ struct MockR2Probe {
     in_flight_puts: std::sync::atomic::AtomicUsize,
     max_in_flight_puts: std::sync::atomic::AtomicUsize,
     put_delay_ms: std::sync::atomic::AtomicU64,
+    /// Successful part PUTs counted toward `abort_after_parts`.
+    parts_ok: std::sync::atomic::AtomicUsize,
+    /// When non-zero, abort the multipart upload (as an R2 lifecycle rule or an external cleanup
+    /// would) right after this many successful part PUTs; later PUTs see `NoSuchUpload`. One-shot.
+    abort_after_parts: std::sync::atomic::AtomicUsize,
+    /// Answer every part PUT with `404 NoSuchUpload`.
+    always_no_such_upload: std::sync::atomic::AtomicBool,
+}
+
+fn no_such_upload_response() -> axum::response::Response {
+    axum::response::Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .body(axum::body::Body::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>NoSuchUpload</Code>\
+             <Message>The specified multipart upload does not exist.</Message></Error>",
+        ))
+        .unwrap()
 }
 
 async fn start_mock_r2_store(probe: Arc<MockR2Probe>) -> Arc<InMemoryObjectStore> {
@@ -2580,7 +2597,11 @@ async fn start_mock_r2_store(probe: Arc<MockR2Probe>) -> Arc<InMemoryObjectStore
 
                     let uid = q.upload_id.expect("uploadId");
                     let pnum = q.part_number.expect("partNumber");
-                    let etag = forge_artifacts_core::ObjectStore::upload_part(
+                    if probe.always_no_such_upload.load(Ordering::SeqCst) {
+                        probe.in_flight_puts.fetch_sub(1, Ordering::SeqCst);
+                        return no_such_upload_response();
+                    }
+                    let etag = match forge_artifacts_core::ObjectStore::upload_part(
                         st.as_ref(),
                         &key,
                         &uid,
@@ -2588,7 +2609,31 @@ async fn start_mock_r2_store(probe: Arc<MockR2Probe>) -> Arc<InMemoryObjectStore
                         body,
                     )
                     .await
-                    .unwrap();
+                    {
+                        Ok(etag) => etag,
+                        // Aborted / unknown UploadId: answer exactly like R2 does.
+                        Err(_) => {
+                            probe.in_flight_puts.fetch_sub(1, Ordering::SeqCst);
+                            return no_such_upload_response();
+                        }
+                    };
+                    let ok = probe.parts_ok.fetch_add(1, Ordering::SeqCst) + 1;
+                    let abort_at = probe.abort_after_parts.load(Ordering::SeqCst);
+                    if abort_at != 0
+                        && ok >= abort_at
+                        && probe
+                            .abort_after_parts
+                            .compare_exchange(abort_at, 0, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                    {
+                        forge_artifacts_core::ObjectStore::abort_multipart_upload(
+                            st.as_ref(),
+                            &key,
+                            &uid,
+                        )
+                        .await
+                        .unwrap();
+                    }
                     probe.in_flight_puts.fetch_sub(1, Ordering::SeqCst);
                     axum::response::Response::builder()
                         .status(StatusCode::OK)
@@ -4517,4 +4562,394 @@ async fn daemon_23_presigned_r2_get_transient_500_retries_on_fetch_and_extract()
         1,
         "non-retryable 403 must fail fast without retrying"
     );
+}
+
+struct DirectR2Stack {
+    registry: Arc<ArtifactRegistry>,
+    store: Arc<InMemoryObjectStore>,
+    srv_url: String,
+    daemon_url: String,
+    dstate: DaemonState,
+}
+
+/// Server (64 KiB direct-to-R2 parts) + uploader daemon (one part in flight) over a mock R2.
+async fn start_direct_r2_stack(
+    tmp: &TempDir,
+    probe: Arc<MockR2Probe>,
+    tweak_registry: impl FnOnce(&mut RegistryConfig),
+    tweak_daemon: impl FnOnce(&mut DaemonConfig),
+) -> DirectR2Stack {
+    let store = start_mock_r2_store(probe).await;
+    let mut rcfg = RegistryConfig {
+        spool_dir: tmp.path().join("server-spool"),
+        r2_part_size: 64 * 1024,
+        direct_r2_min_bytes: 128 * 1024,
+        ..Default::default()
+    };
+    tweak_registry(&mut rcfg);
+    let registry = Arc::new(ArtifactRegistry::new(rcfg, store.clone()).await.unwrap());
+    let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_url = format!("http://{}", srv_listener.local_addr().unwrap());
+    let reg_for_srv = registry.clone();
+    tokio::spawn(async move {
+        let _ = serve_on_listener(
+            srv_listener,
+            AppState {
+                registry: reg_for_srv,
+                auth: Arc::new(AuthConfig::from_raw_tokens(
+                    vec!["up-secret".into()],
+                    vec!["dl-secret".into()],
+                    vec![],
+                )),
+                janitor: JanitorConfig::default(),
+            },
+        )
+        .await;
+    });
+
+    let mut dcfg = DaemonConfig::new(&srv_url, "up-secret", tmp.path().join("daemon-spool"));
+    dcfg.direct_r2_min_bytes = 128 * 1024;
+    dcfg.max_in_flight_chunks = 1;
+    dcfg.initial_retry_backoff = Duration::from_millis(15);
+    dcfg.local_cache_max_bytes = 0;
+    tweak_daemon(&mut dcfg);
+    let dstate = DaemonState::new(dcfg).await.unwrap();
+    let d_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let daemon_url = format!("http://{}", d_listener.local_addr().unwrap());
+    let router_state = dstate.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(d_listener, build_daemon_router(router_state)).await;
+    });
+    DirectR2Stack {
+        registry,
+        store,
+        srv_url,
+        daemon_url,
+        dstate,
+    }
+}
+
+fn direct_r2_payload(len: usize, salt: usize) -> Vec<u8> {
+    (0..len).map(|i| ((i * 31 + salt) & 0xFF) as u8).collect()
+}
+
+/// 24. Production regression (fsx, soldr run 47559565632): the server janitor reaped live
+///     direct-to-R2 sessions after `upload_stall_timeout` because part bytes go straight to R2
+///     and the server sees no traffic between init and complete. It aborted the multipart
+///     upload mid-flight, so later part PUTs got `404 NoSuchUpload`.
+///     - A direct-to-R2 upload that outlives `upload_stall_timeout` while the janitor sweeps
+///       continuously completes on its first attempt with no multipart abort.
+///     - An abandoned direct-to-R2 session is still reaped (and its multipart upload aborted)
+///       once `direct_r2_session_timeout` elapses.
+#[tokio::test]
+async fn daemon_24_janitor_never_aborts_live_direct_r2_upload_but_reaps_abandoned_session() {
+    use std::sync::atomic::Ordering;
+
+    let tmp = TempDir::new().unwrap();
+    let probe = Arc::new(MockR2Probe::default());
+    probe.put_delay_ms.store(120, Ordering::Relaxed);
+    let stack = start_direct_r2_stack(
+        &tmp,
+        probe.clone(),
+        |r| {
+            r.upload_stall_timeout = Duration::from_millis(150);
+            r.direct_r2_session_timeout = Duration::from_millis(1500);
+        },
+        |_| {},
+    )
+    .await;
+
+    // Sweep the spool every 25 ms, as the production janitor does (every 15 s) over a much
+    // longer upload.
+    let sweeping = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let sweeper = {
+        let registry = stack.registry.clone();
+        let sweeping = sweeping.clone();
+        tokio::spawn(async move {
+            while sweeping.load(Ordering::SeqCst) {
+                let _ = forge_artifacts_core::run_janitor_sweep(
+                    &registry,
+                    &JanitorConfig::default(),
+                    false,
+                    false,
+                )
+                .await;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+    };
+
+    // 256 KiB -> 4 parts x 120 ms, sequential: ~500 ms, i.e. > 3x upload_stall_timeout.
+    let payload = direct_r2_payload(256 * 1024, 7);
+    let expected_sha = hex::encode(Sha256::digest(&payload));
+    let key = "soldr/2400/1/slow-direct.tar";
+    let src = tmp.path().join("slow-direct.tar");
+    std::fs::write(&src, &payload).unwrap();
+
+    let client = ArtifactClient::new(&stack.srv_url, Some("up-secret".into())).unwrap();
+    let outcome = client
+        .handoff_with_priority(
+            Some(&stack.daemon_url),
+            key,
+            &src,
+            None,
+            false,
+            false,
+            UploadPriority::High,
+        )
+        .await
+        .unwrap();
+    let HandoffOutcome::Daemon(handoff) = outcome else {
+        panic!("expected daemon handoff, got {outcome:?}");
+    };
+    let rec = client
+        .wait_for_daemon_commit(&stack.daemon_url, &handoff.job_id, Duration::from_secs(20))
+        .await
+        .expect("slow direct-to-R2 upload must commit despite janitor sweeps");
+    sweeping.store(false, Ordering::SeqCst);
+    sweeper.await.unwrap();
+
+    assert_eq!(rec.status, JobStatus::Completed);
+    assert_eq!(rec.upload_mode, Some(UploadMode::DirectR2));
+    assert_eq!(rec.attempts, 1, "no retry: the session must never be lost");
+    assert_eq!(
+        stack.store.abort_multipart_calls.load(Ordering::SeqCst),
+        0,
+        "janitor must not abort a live direct-to-R2 multipart upload"
+    );
+    assert_eq!(
+        probe.put_calls.load(Ordering::SeqCst),
+        4,
+        "each part sent exactly once"
+    );
+    assert_eq!(stack.store.get_bytes(key).unwrap(), payload);
+
+    let dl = ArtifactClient::new(&stack.srv_url, Some("dl-secret".into())).unwrap();
+    let out = tmp.path().join("slow-direct.out");
+    let fetched = dl
+        .fetch(
+            key,
+            &out,
+            FetchOptions {
+                wait_for_registration: Duration::from_secs(5),
+                expected_sha256: Some(expected_sha),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), payload);
+    assert_eq!(fetched.size_bytes, payload.len() as u64);
+
+    // An abandoned session (init, never completed) is reaped after direct_r2_session_timeout.
+    let abandoned_key = "soldr/2400/1/abandoned.tar";
+    let init: serde_json::Value = reqwest::Client::new()
+        .post(format!(
+            "{}/v1/direct-r2/init/{abandoned_key}",
+            stack.srv_url
+        ))
+        .bearer_auth("up-secret")
+        .json(&serde_json::json!({ "size_bytes": 256 * 1024 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(init["mode"], "direct_r2", "init response: {init}");
+    assert_eq!(stack.store.active_multipart_count(), 1);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    forge_artifacts_core::run_janitor_sweep(
+        &stack.registry,
+        &JanitorConfig::default(),
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        stack.store.active_multipart_count(),
+        1,
+        "a direct-to-R2 session younger than direct_r2_session_timeout must survive"
+    );
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let report = forge_artifacts_core::run_janitor_sweep(
+        &stack.registry,
+        &JanitorConfig::default(),
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.stalled_uploads_failed, 1);
+    assert_eq!(
+        stack.store.active_multipart_count(),
+        0,
+        "abandoned direct-to-R2 multipart upload must be aborted"
+    );
+}
+
+/// 25. The R2 multipart upload disappears mid-upload (lifecycle rule, external abort): later
+///     part PUTs get `404 NoSuchUpload`. The client must restart cleanly with a NEW UploadId and
+///     re-send every part (never resume onto the dead UploadId), and the handoff only reports
+///     success once the artifact is committed and fetchable.
+#[tokio::test]
+async fn daemon_25_no_such_upload_mid_upload_restarts_with_new_upload_id_and_resends_all_parts() {
+    use std::sync::atomic::Ordering;
+
+    let tmp = TempDir::new().unwrap();
+    let probe = Arc::new(MockR2Probe::default());
+    probe.put_delay_ms.store(10, Ordering::Relaxed);
+    // 5 parts; the multipart upload is aborted right after part 2 succeeds.
+    probe.abort_after_parts.store(2, Ordering::SeqCst);
+    let stack = start_direct_r2_stack(&tmp, probe.clone(), |_| {}, |_| {}).await;
+
+    let payload = direct_r2_payload(5 * 64 * 1024 - 1000, 3);
+    let expected_sha = hex::encode(Sha256::digest(&payload));
+    let key = "soldr/2500/1/lost-session.tar";
+    let src = tmp.path().join("lost-session.tar");
+    std::fs::write(&src, &payload).unwrap();
+
+    let client = ArtifactClient::new(&stack.srv_url, Some("up-secret".into())).unwrap();
+    let HandoffOutcome::Daemon(handoff) = client
+        .handoff_with_priority(
+            Some(&stack.daemon_url),
+            key,
+            &src,
+            None,
+            false,
+            false,
+            UploadPriority::High,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected daemon handoff");
+    };
+    let rec = client
+        .wait_for_daemon_commit(&stack.daemon_url, &handoff.job_id, Duration::from_secs(20))
+        .await
+        .expect("lost direct-to-R2 session must be restarted and committed");
+
+    assert_eq!(rec.status, JobStatus::Completed);
+    assert_eq!(rec.upload_mode, Some(UploadMode::DirectR2));
+    assert_eq!(
+        rec.attempts, 1,
+        "the restart happens inside one upload attempt, not via daemon-level retries"
+    );
+    assert_eq!(
+        stack.store.create_multipart_calls.load(Ordering::SeqCst),
+        2,
+        "exactly one restart with a fresh multipart UploadId"
+    );
+    // 2 parts ok + 1 NoSuchUpload on the dead session, then all 5 parts re-sent.
+    assert_eq!(probe.put_calls.load(Ordering::SeqCst), 2 + 1 + 5);
+    assert_eq!(stack.store.active_multipart_count(), 0);
+    assert_eq!(stack.store.get_bytes(key).unwrap(), payload);
+
+    let dl = ArtifactClient::new(&stack.srv_url, Some("dl-secret".into())).unwrap();
+    let out = tmp.path().join("lost-session.out");
+    dl.fetch(
+        key,
+        &out,
+        FetchOptions {
+            wait_for_registration: Duration::from_secs(5),
+            expected_sha256: Some(expected_sha),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), payload);
+}
+
+/// 26. When the upload can never be committed (every part PUT answers `NoSuchUpload`), the
+///     handoff must NOT report success: `wait_for_daemon_commit` fails so the CI job takes its
+///     GitHub `upload-artifact` fallback, and consumers never see the artifact as available.
+#[tokio::test]
+async fn daemon_26_handoff_reports_failure_when_upload_never_commits() {
+    use std::sync::atomic::Ordering;
+
+    let tmp = TempDir::new().unwrap();
+    let probe = Arc::new(MockR2Probe::default());
+    probe.always_no_such_upload.store(true, Ordering::SeqCst);
+    let stack = start_direct_r2_stack(
+        &tmp,
+        probe.clone(),
+        |_| {},
+        |d| {
+            d.max_retries = 2;
+            d.initial_retry_backoff = Duration::from_millis(5);
+        },
+    )
+    .await;
+
+    let payload = direct_r2_payload(256 * 1024, 11);
+    let key = "soldr/2600/1/never-commits.tar";
+    let src = tmp.path().join("never-commits.tar");
+    std::fs::write(&src, &payload).unwrap();
+
+    let client = ArtifactClient::new(&stack.srv_url, Some("up-secret".into())).unwrap();
+    let HandoffOutcome::Daemon(handoff) = client
+        .handoff_with_priority(
+            Some(&stack.daemon_url),
+            key,
+            &src,
+            None,
+            false,
+            false,
+            UploadPriority::High,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected daemon handoff");
+    };
+    let err = client
+        .wait_for_daemon_commit(&stack.daemon_url, &handoff.job_id, Duration::from_secs(20))
+        .await
+        .expect_err("an upload that never commits must not report success");
+    match &err {
+        ClientError::HandoffNotCommitted { job_id, reason } => {
+            assert_eq!(job_id, &handoff.job_id);
+            assert!(reason.contains("NoSuchUpload"), "reason: {reason}");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    let job = stack
+        .dstate
+        .jobs
+        .read()
+        .await
+        .get(&handoff.job_id)
+        .cloned()
+        .unwrap();
+    assert_eq!(job.status, JobStatus::Failed);
+    assert!(stack.store.get_bytes(key).is_none());
+
+    // Consumers must not find a committed artifact.
+    let dl = ArtifactClient::new(&stack.srv_url, Some("dl-secret".into())).unwrap();
+    let fetched = dl
+        .fetch(
+            key,
+            &tmp.path().join("never-commits.out"),
+            FetchOptions {
+                wait_for_registration: Duration::from_millis(500),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        fetched.is_err(),
+        "uncommitted artifact must not be fetchable"
+    );
+
+    // An unknown job id is a failure too (the daemon lost the job), never a success.
+    let unknown = client
+        .wait_for_daemon_commit(&stack.daemon_url, "no-such-job", Duration::from_secs(5))
+        .await;
+    assert!(matches!(
+        unknown,
+        Err(ClientError::HandoffNotCommitted { .. })
+    ));
 }

@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use forge_artifacts_core::{
-    ArtifactPhase, DirectR2CompleteRequest, DirectR2CompletedPart, DirectR2InitRequest,
-    DirectR2InitResponse, DirectR2PartUrl, RegisterRequest, RegisterResponse, UploadChunkResponse,
-    UploadCompleteResponse,
+    ArtifactPhase, DirectR2AbortRequest, DirectR2CompleteRequest, DirectR2CompletedPart,
+    DirectR2InitRequest, DirectR2InitResponse, DirectR2PartUrl, RegisterRequest, RegisterResponse,
+    UploadChunkResponse, UploadCompleteResponse,
 };
 use reqwest::{header, Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,10 @@ pub const DEFAULT_MAX_IN_FLIGHT_CHUNKS: usize = 3;
 /// Default minimum artifact size in bytes (8 MiB) to attempt hybrid direct-to-R2 presigned
 /// multipart upload before falling back to pipelined chunked relay.
 pub const DEFAULT_DIRECT_R2_MIN_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Maximum number of times one `upload_file_with_mode` call restarts a lost direct-to-R2
+/// session (new `init` with a fresh R2 UploadId, every part re-sent) before giving up.
+pub const MAX_DIRECT_R2_SESSION_RESTARTS: usize = 3;
 
 /// Telemetry indicator for which upload transport completed an artifact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,22 +125,33 @@ pub enum ChunkedUploadError {
         status: Option<u16>,
         message: String,
     },
+    /// The direct-to-R2 multipart session is gone: R2 answered `NoSuchUpload` (404) or rejected
+    /// an expired presigned part URL (403). Parts already sent belong to a dead UploadId, so the
+    /// upload must be restarted from scratch with a fresh session. Retryable.
+    SessionLost {
+        status: Option<u16>,
+        message: String,
+    },
 }
 
 impl ChunkedUploadError {
     pub fn is_retryable(&self) -> bool {
-        matches!(self, Self::Retryable { .. })
+        matches!(self, Self::Retryable { .. } | Self::SessionLost { .. })
     }
 
     pub fn status(&self) -> Option<u16> {
         match self {
-            Self::Retryable { status, .. } | Self::Fatal { status, .. } => *status,
+            Self::Retryable { status, .. }
+            | Self::Fatal { status, .. }
+            | Self::SessionLost { status, .. } => *status,
         }
     }
 
     pub fn message(&self) -> &str {
         match self {
-            Self::Retryable { message, .. } | Self::Fatal { message, .. } => message,
+            Self::Retryable { message, .. }
+            | Self::Fatal { message, .. }
+            | Self::SessionLost { message, .. } => message,
         }
     }
 }
@@ -522,6 +537,7 @@ async fn try_init_direct_r2(
     clean_key: &str,
     req: &ChunkedUploadRequest<'_>,
     opts: &ChunkedUploadOptions,
+    restart_upload_id: Option<&str>,
 ) -> Result<DirectR2InitOutcome, ChunkedUploadError> {
     let init_url = format!("{clean_base}/v1/direct-r2/init/{clean_key}");
     let init_body = DirectR2InitRequest {
@@ -529,6 +545,7 @@ async fn try_init_direct_r2(
         sha256: Some(req.sha256.to_string()),
         content_type: Some(req.content_type.to_string()),
         ttl_secs: req.ttl_secs,
+        restart_upload_id: restart_upload_id.map(str::to_string),
     };
 
     let mut r = http
@@ -717,10 +734,11 @@ async fn upload_single_r2_part_with_retries(
                 } else {
                     let body = resp.text().await.unwrap_or_default();
                     let st_u16 = status.as_u16();
-                    // Expired presigned URL (403) or aborted multipart (404): bail immediately as
-                    // Retryable so the outer retry loop can re-init fresh presigned URLs.
+                    // Expired presigned URL (403) or aborted multipart (404 NoSuchUpload): the
+                    // session is dead. Bail immediately so the caller restarts the whole upload
+                    // with a fresh UploadId and re-sends every part.
                     if matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) {
-                        return Err(ChunkedUploadError::Retryable {
+                        return Err(ChunkedUploadError::SessionLost {
                             status: Some(st_u16),
                             message: format!(
                                 "direct-r2 part {} HTTP {status}: {body}",
@@ -876,6 +894,40 @@ async fn send_direct_r2_complete(
     })
 }
 
+/// Best-effort `POST /v1/direct-r2/abort/{key}`; older servers without the endpoint (404) and
+/// transport errors are ignored, leaving the session to the server janitor.
+async fn abort_direct_r2_session(
+    http: &Client,
+    clean_base: &str,
+    clean_key: &str,
+    upload_id: &str,
+    token: Option<&str>,
+) {
+    let mut r = http
+        .post(format!("{clean_base}/v1/direct-r2/abort/{clean_key}"))
+        .timeout(Duration::from_secs(10))
+        .json(&DirectR2AbortRequest {
+            upload_id: upload_id.to_string(),
+        });
+    if let Some(tok) = token.filter(|t| !t.is_empty()) {
+        r = r.bearer_auth(tok);
+    }
+    match r.send().await {
+        Ok(resp) => debug!(
+            key = clean_key,
+            upload_id,
+            status = resp.status().as_u16(),
+            "released abandoned direct-to-R2 session"
+        ),
+        Err(e) => debug!(
+            key = clean_key,
+            upload_id,
+            error = %e,
+            "could not release abandoned direct-to-R2 session"
+        ),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn upload_parts_direct_r2(
     http: &Client,
@@ -1007,37 +1059,83 @@ pub async fn upload_file_with_mode(
                 message: format!("cannot open artifact file {}: {e}", req.file_path.display()),
             })?;
 
-        match try_init_direct_r2(http, clean_base, clean_key, req, opts).await? {
-            DirectR2InitOutcome::DirectR2 {
-                upload_id,
-                r2_upload_id,
-                parts,
-            } => {
-                let response = upload_parts_direct_r2(
-                    http,
-                    clean_base,
-                    clean_key,
-                    &upload_id,
-                    &r2_upload_id,
+        // A lost session (NoSuchUpload / expired part URL) is restarted cleanly: a new `init`
+        // naming the dead session's `upload_id` makes the server abort it and hand out a fresh
+        // R2 UploadId, and every part is re-sent. Parts are never resumed onto a dead UploadId.
+        let mut restart_upload_id: Option<String> = None;
+        let mut restarts = 0usize;
+        loop {
+            match try_init_direct_r2(
+                http,
+                clean_base,
+                clean_key,
+                req,
+                opts,
+                restart_upload_id.as_deref(),
+            )
+            .await?
+            {
+                DirectR2InitOutcome::DirectR2 {
+                    upload_id,
+                    r2_upload_id,
                     parts,
-                    req,
-                    opts,
-                )
-                .await?;
-                return Ok(UploadOutcome {
-                    response,
-                    mode: UploadMode::DirectR2,
-                });
-            }
-            DirectR2InitOutcome::AlreadyReady(response) => {
-                return Ok(UploadOutcome {
-                    response,
-                    mode: UploadMode::DirectR2,
-                });
-            }
-            DirectR2InitOutcome::FallbackRelay { upload_id } => {
-                if let Some(uid) = upload_id.filter(|s| !s.trim().is_empty()) {
-                    fallback_upload_id = Some(uid);
+                } => {
+                    match upload_parts_direct_r2(
+                        http,
+                        clean_base,
+                        clean_key,
+                        &upload_id,
+                        &r2_upload_id,
+                        parts,
+                        req,
+                        opts,
+                    )
+                    .await
+                    {
+                        Ok(response) => {
+                            return Ok(UploadOutcome {
+                                response,
+                                mode: UploadMode::DirectR2,
+                            });
+                        }
+                        Err(err @ ChunkedUploadError::SessionLost { .. })
+                            if restarts < MAX_DIRECT_R2_SESSION_RESTARTS =>
+                        {
+                            restarts += 1;
+                            warn!(
+                                key = clean_key,
+                                upload_id,
+                                r2_upload_id,
+                                restart = restarts,
+                                max_restarts = MAX_DIRECT_R2_SESSION_RESTARTS,
+                                error = err.message(),
+                                "direct-to-R2 multipart session lost; restarting with a new UploadId and re-sending all parts"
+                            );
+                            restart_upload_id = Some(upload_id);
+                            continue;
+                        }
+                        Err(err) => {
+                            // Giving up on this session: release it so the next attempt's
+                            // `init` starts cleanly instead of hitting 409 until it is reaped.
+                            abort_direct_r2_session(
+                                http, clean_base, clean_key, &upload_id, req.token,
+                            )
+                            .await;
+                            return Err(err);
+                        }
+                    }
+                }
+                DirectR2InitOutcome::AlreadyReady(response) => {
+                    return Ok(UploadOutcome {
+                        response,
+                        mode: UploadMode::DirectR2,
+                    });
+                }
+                DirectR2InitOutcome::FallbackRelay { upload_id } => {
+                    if let Some(uid) = upload_id.filter(|s| !s.trim().is_empty()) {
+                        fallback_upload_id = Some(uid);
+                    }
+                    break;
                 }
             }
         }

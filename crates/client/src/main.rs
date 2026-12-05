@@ -5,12 +5,15 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use forge_artifact::{
     build_daemon_router, build_peer_router, ArtifactClient, CompressionMode, DaemonConfig,
-    DaemonState, FetchOptions, UploadPriority, DEFAULT_DIRECT_R2_MIN_BYTES,
+    DaemonState, FetchOptions, HandoffOutcome, UploadPriority, DEFAULT_DIRECT_R2_MIN_BYTES,
     DEFAULT_LOCAL_CACHE_MAX_BYTES, DEFAULT_LOCAL_CACHE_TTL_SECS, DEFAULT_MAX_IN_FLIGHT_CHUNKS,
     DEFAULT_UPLOAD_CHUNK_SIZE, DEFAULT_ZSTD_LEVEL,
 };
 use tracing::info;
 use tracing_subscriber::EnvFilter;
+
+/// Default seconds `handoff` waits for a daemon upload to be durably committed.
+const DEFAULT_COMMIT_TIMEOUT_SECS: u64 = 1800;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -149,6 +152,19 @@ enum Command {
             value_parser = clap::value_parser!(i32).range(1..=19)
         )]
         compress_level: i32,
+        /// Return as soon as the daemon has accepted the bytes, without waiting for the upload
+        /// to be committed. Unsafe for CI handoffs: a later upload failure is not reported, so
+        /// the job skips its fallback and consumers find no artifact.
+        #[arg(long, env = "FORGE_ARTIFACT_NO_WAIT_COMMIT")]
+        no_wait_commit: bool,
+        /// Maximum seconds to wait for a daemon handoff to be durably committed before failing
+        /// (non-zero exit) so the caller takes its fallback path.
+        #[arg(
+            long,
+            env = "FORGE_ARTIFACT_COMMIT_TIMEOUT_SECS",
+            default_value_t = DEFAULT_COMMIT_TIMEOUT_SECS
+        )]
+        commit_timeout_secs: u64,
     },
     /// Fetch an artifact (local/LAN cache, direct R2 redirect, or live cut-through stalled HTTP stream).
     Fetch {
@@ -303,6 +319,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             priority,
             compress,
             compress_level,
+            no_wait_commit,
+            commit_timeout_secs,
         } => {
             let effective_daemon_url = resolve_daemon_url(daemon_url);
             let client = ArtifactClient::new(cache_url, token)?;
@@ -333,6 +351,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     )
                     .await?
             };
+            // The daemon accepting the bytes is not success: the job may only report a
+            // handoff once the artifact is durably committed, or it skips its fallback and
+            // consumers never find the artifact. A failure here exits non-zero.
+            if let (HandoffOutcome::Daemon(resp), Some(durl), false) =
+                (&outcome, effective_daemon_url.as_deref(), no_wait_commit)
+            {
+                let rec = client
+                    .wait_for_daemon_commit(
+                        durl,
+                        &resp.job_id,
+                        Duration::from_secs(commit_timeout_secs),
+                    )
+                    .await?;
+                info!(
+                    key = %rec.key,
+                    job_id = %rec.job_id,
+                    attempts = rec.attempts,
+                    "handoff committed to the artifact cache"
+                );
+            }
             println!("{}", serde_json::to_string_pretty(&outcome)?);
         }
         Command::Fetch {

@@ -20,9 +20,10 @@ use tracing::{error, info, warn};
 use forge_artifacts_core::{
     evaluate_alerts, run_janitor_sweep, validate_artifact_key, validate_artifact_prefix,
     AdminSummaryResponse, ArtifactPhase, ArtifactRegistry, AuthConfig, AuthPrincipal, ByteRange,
-    ChunkUploadParams, DirectR2CompleteRequest, DirectR2InitRequest, JanitorConfig, OidcError,
-    RegisterRequest, RegisterResponse, ResolveOutcome, Role, SpoolByteStream, SpoolError,
-    SweepRequest, UploadCompleteResponse, UploadInitRequest,
+    ChunkUploadParams, DirectR2AbortRequest, DirectR2AbortResponse, DirectR2CompleteRequest,
+    DirectR2InitRequest, JanitorConfig, OidcError, RegisterRequest, RegisterResponse,
+    ResolveOutcome, Role, SpoolByteStream, SpoolError, SweepRequest, UploadCompleteResponse,
+    UploadInitRequest,
 };
 
 #[derive(Clone)]
@@ -216,6 +217,7 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/direct-r2/complete/{*key}",
             post(handle_direct_r2_complete),
         )
+        .route("/v1/direct-r2/abort/{*key}", post(handle_direct_r2_abort))
         .route("/v1/lease/{*key}", post(handle_lease))
         .route("/v1/stream/{*key}", get(handle_download))
         .route("/v1/artifacts/{*key}", get(handle_download))
@@ -1139,6 +1141,29 @@ async fn handle_direct_r2_complete(
         .await
     {
         Ok(resp) => Json(resp).into_response(),
+        Err(e) => spool_err_to_response(e),
+    }
+}
+
+async fn handle_direct_r2_abort(
+    State(state): State<AppState>,
+    Path(raw_key): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<DirectR2AbortRequest>,
+) -> Response {
+    if let Err(resp) = require_key_access(&state.auth, &headers, Role::Upload, &raw_key) {
+        return resp;
+    }
+    match state
+        .registry
+        .abort_direct_r2_upload(&raw_key, &req.upload_id)
+        .await
+    {
+        Ok(aborted) => Json(DirectR2AbortResponse {
+            key: raw_key.trim_start_matches('/').to_string(),
+            aborted,
+        })
+        .into_response(),
         Err(e) => spool_err_to_response(e),
     }
 }

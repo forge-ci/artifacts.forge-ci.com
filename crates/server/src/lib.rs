@@ -285,6 +285,8 @@ async fn build_admin_summary(state: &AppState) -> AdminSummaryResponse {
         r2_ttl_secs: state.janitor.fallback_r2_ttl.as_secs(),
         counters,
         last_janitor_sweep,
+        r2_last_success_unix: state.registry.stats.r2_last_success(),
+        r2_last_error: state.registry.stats.r2_last_error(),
         alerts,
     }
 }
@@ -436,6 +438,21 @@ async fn handle_metrics(State(state): State<AppState>, headers: HeaderMap) -> Re
         out,
         "forge_artifacts_r2_metadata_unreadable {r2_unreadable}"
     );
+
+    let r2_last_success = summary.r2_last_success_unix.unwrap_or(0);
+    let _ = writeln!(out, "# HELP forge_artifacts_r2_last_success_timestamp_seconds End of the last successful R2 janitor pass (0 = none since start).");
+    let _ = writeln!(
+        out,
+        "# TYPE forge_artifacts_r2_last_success_timestamp_seconds gauge"
+    );
+    let _ = writeln!(
+        out,
+        "forge_artifacts_r2_last_success_timestamp_seconds {r2_last_success}"
+    );
+    let r2_failed = u8::from(summary.r2_last_error.is_some());
+    let _ = writeln!(out, "# HELP forge_artifacts_r2_last_pass_failed Whether the latest R2 janitor pass failed (the error is in the admin summary).");
+    let _ = writeln!(out, "# TYPE forge_artifacts_r2_last_pass_failed gauge");
+    let _ = writeln!(out, "forge_artifacts_r2_last_pass_failed {r2_failed}");
 
     let _ = writeln!(
         out,

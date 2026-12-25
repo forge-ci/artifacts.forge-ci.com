@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -9,7 +9,7 @@ use tracing::{info, warn};
 
 use crate::protocol::ArtifactPhase;
 use crate::r2::{ObjectListItem, StoreError};
-use crate::spool::ArtifactRegistry;
+use crate::spool::{ArtifactEntry, ArtifactRegistry};
 
 #[derive(Debug, Clone)]
 pub struct JanitorConfig {
@@ -26,9 +26,10 @@ pub struct JanitorConfig {
     pub multipart_abort_age: Duration,
     /// How long to retain `Failed` entries in memory before pruning metadata.
     pub failed_metadata_retention: Duration,
-    /// Suspend budget eviction for this long after the process starts. Redirect grants are in
-    /// memory, so the server sets this to the presigned URL lifetime: every URL handed out by
-    /// the previous process has run out when it ends.
+    /// The lifetime of a presigned download URL, as far as a restart is concerned. Redirect
+    /// grants are in memory, so budget eviction is suspended for this long after the process
+    /// starts, and TTL deletion waits this long after an object has expired: every URL handed
+    /// out by a previous process has run out by then.
     pub restart_grace: Duration,
 }
 
@@ -54,11 +55,41 @@ pub struct JanitorState {
     redirect_grants: Mutex<HashMap<String, Instant>>,
     /// `x-amz-meta-expires-at` already read, per object version (`key`, `last_modified`).
     expiry_cache: Mutex<HashMap<String, CachedExpiry>>,
-    /// Keys whose last metadata read failed; they are read after all others.
-    failed_reads: Mutex<HashSet<String>>,
+    /// Calls that failed last time: metadata reads and deletes by key, multipart aborts by
+    /// upload id.
+    failed_reads: Mutex<FailureLog>,
+    failed_deletes: Mutex<FailureLog>,
+    failed_aborts: Mutex<FailureLog>,
     /// When each key was last uploaded, kept apart from the registry entry, which a
     /// concurrent spool sweep may prune while an R2 pass is still running.
     commits: Mutex<HashMap<String, Instant>>,
+}
+
+/// Failed calls in the order they failed. Sorting by `rank` puts what never failed first and
+/// then the one tried longest ago, so a few permanent failures cannot block the rest.
+#[derive(Debug, Default)]
+struct FailureLog {
+    latest: u64,
+    at: HashMap<String, u64>,
+}
+
+impl FailureLog {
+    fn note(&mut self, id: &str, ok: bool) {
+        if ok {
+            self.at.remove(id);
+        } else {
+            self.latest += 1;
+            self.at.insert(id.to_string(), self.latest);
+        }
+    }
+
+    fn rank(&self, id: &str) -> Option<u64> {
+        self.at.get(id).copied()
+    }
+}
+
+fn lock(log: &Mutex<FailureLog>) -> std::sync::MutexGuard<'_, FailureLog> {
+    log.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -74,6 +105,8 @@ impl Default for JanitorState {
             redirect_grants: Mutex::default(),
             expiry_cache: Mutex::default(),
             failed_reads: Mutex::default(),
+            failed_deletes: Mutex::default(),
+            failed_aborts: Mutex::default(),
             commits: Mutex::default(),
         }
     }
@@ -110,10 +143,7 @@ impl JanitorState {
     }
 
     fn read_failed_before(&self, key: &str) -> bool {
-        self.failed_reads
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(key)
+        lock(&self.failed_reads).rank(key).is_some()
     }
 
     fn redirect_open(&self, key: &str) -> bool {
@@ -139,21 +169,23 @@ impl JanitorState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|k, c| versions.get(k.as_str()) == Some(&c.last_modified));
-        self.failed_reads
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|k| versions.contains_key(k.as_str()));
+        for log in [&self.failed_reads, &self.failed_deletes] {
+            lock(log)
+                .at
+                .retain(|k, _| versions.contains_key(k.as_str()));
+        }
     }
 }
 
 /// Unreadable objects named individually per pass; the counters cover the rest.
 const MAX_UNREADABLE_WARNINGS: usize = 10;
 
-/// Deadline for one `HEAD` or `DELETE`; the HTTP client's own is sized for uploads.
-const R2_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Deadline for one `HEAD`, `DELETE` or abort; the HTTP client's own is sized for uploads.
+pub(crate) const R2_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// After this many failed reads in a row, a pass stops reading metadata.
-const MAX_CONSECUTIVE_READ_FAILURES: usize = 3;
+/// After this many failures in a row, a pass stops reading metadata, deleting objects or
+/// aborting multipart uploads (each counted on its own).
+const MAX_CONSECUTIVE_FAILURES: usize = 3;
 
 const COMMIT_MEMORY: Duration = Duration::from_secs(24 * 3600);
 
@@ -178,8 +210,11 @@ async fn read_expiries(
     report: &mut JanitorReport,
 ) -> HashMap<String, ExpiryRead> {
     let state = &registry.janitor_state;
-    // Stable, so still oldest-first: keys that failed before must not use up the failures.
-    objects.sort_by_key(|o| state.read_failed_before(&o.key));
+    // Stable, so still oldest-first among the keys that never failed.
+    {
+        let failed = lock(&state.failed_reads);
+        objects.sort_by_key(|o| failed.rank(&o.key));
+    }
     let mut reads = HashMap::new();
     let mut failures_in_a_row = 0;
     for obj in objects {
@@ -187,7 +222,7 @@ async fn read_expiries(
             reads.insert(obj.key.clone(), Ok(Some(hit)));
             continue;
         }
-        if failures_in_a_row >= MAX_CONSECUTIVE_READ_FAILURES {
+        if failures_in_a_row >= MAX_CONSECUTIVE_FAILURES {
             continue;
         }
         report.r2_metadata_reads += 1;
@@ -201,11 +236,10 @@ async fn read_expiries(
             Ok(Err(e)) => Err(e.to_string()),
             Err(_) => Err(format!("no reply in {}s", R2_CALL_TIMEOUT.as_secs())),
         };
-        let mut failed = state.failed_reads.lock().unwrap_or_else(|e| e.into_inner());
+        lock(&state.failed_reads).note(&obj.key, read.is_ok());
         match &read {
             Ok(found) => {
                 failures_in_a_row = 0;
-                failed.remove(&obj.key);
                 if let Some(found) = found {
                     state
                         .expiry_cache
@@ -214,22 +248,35 @@ async fn read_expiries(
                         .insert(obj.key.clone(), *found);
                 }
             }
-            Err(_) => {
-                failures_in_a_row += 1;
-                failed.insert(obj.key.clone());
-            }
+            Err(_) => failures_in_a_row += 1,
         }
-        drop(failed);
         reads.insert(obj.key.clone(), read);
     }
     reads
 }
 
-async fn delete_with_deadline(registry: &ArtifactRegistry, key: &str) -> Result<(), String> {
-    match tokio::time::timeout(R2_CALL_TIMEOUT, registry.store.delete_object(key)).await {
+async fn with_deadline(
+    call: impl std::future::Future<Output = Result<(), StoreError>>,
+) -> Result<(), String> {
+    match tokio::time::timeout(R2_CALL_TIMEOUT, call).await {
         Ok(result) => result.map_err(|e| e.to_string()),
         Err(_) => Err(format!("no reply in {}s", R2_CALL_TIMEOUT.as_secs())),
     }
+}
+
+/// Delete one object, keeping the pass's count of failures in a row.
+async fn delete_counted(
+    registry: &ArtifactRegistry,
+    key: &str,
+    failures_in_a_row: &mut usize,
+) -> Result<(), String> {
+    let result = with_deadline(registry.store.delete_object(key)).await;
+    lock(&registry.janitor_state.failed_deletes).note(key, result.is_ok());
+    *failures_in_a_row = match result {
+        Ok(()) => 0,
+        Err(_) => *failures_in_a_row + 1,
+    };
+    result
 }
 
 /// Fresh check right before a delete: the pass's snapshot is as old as the pass itself. A key
@@ -281,6 +328,9 @@ pub struct JanitorReport {
     /// `HEAD` requests this pass sent to read object expiry.
     #[serde(default)]
     pub r2_metadata_reads: usize,
+    /// Deletes and aborts not sent because they had started failing.
+    #[serde(default)]
+    pub r2_deletes_deferred: usize,
     /// Objects not read this pass because reads had started failing.
     #[serde(default)]
     pub r2_metadata_deferred: usize,
@@ -306,6 +356,19 @@ pub async fn run_janitor_sweep(
     dry_run: bool,
     include_r2: bool,
 ) -> Result<JanitorReport, StoreError> {
+    let result = sweep(registry, jcfg, dry_run, include_r2).await;
+    if include_r2 && !dry_run {
+        registry.stats.record_r2_pass(result.as_ref().err());
+    }
+    result
+}
+
+async fn sweep(
+    registry: &ArtifactRegistry,
+    jcfg: &JanitorConfig,
+    dry_run: bool,
+    include_r2: bool,
+) -> Result<JanitorReport, StoreError> {
     let mut report = JanitorReport {
         dry_run,
         ..Default::default()
@@ -320,7 +383,7 @@ pub async fn run_janitor_sweep(
         map.values().cloned().collect()
     };
 
-    let mut keys_to_prune_meta = Vec::new();
+    let mut to_prune: Vec<Arc<ArtifactEntry>> = Vec::new();
     for entry in entries_snapshot {
         let mut fail_reason: Option<(&'static str, String)> = None;
         {
@@ -365,14 +428,14 @@ pub async fn run_janitor_sweep(
                         && entry.active_stream_leases.load(Ordering::Acquire) == 0
                         && st.reservations.is_empty() =>
                 {
-                    keys_to_prune_meta.push(entry.key.clone());
+                    to_prune.push(entry.clone());
                 }
                 ArtifactPhase::Ready
                     if st.expires_at <= now_utc
                         && entry.active_stream_leases.load(Ordering::Acquire) == 0
                         && st.reservations.is_empty() =>
                 {
-                    keys_to_prune_meta.push(entry.key.clone());
+                    to_prune.push(entry.clone());
                 }
                 _ => {}
             }
@@ -397,12 +460,12 @@ pub async fn run_janitor_sweep(
 
     if !dry_run {
         let mut map = registry.entries.write().await;
-        for k in keys_to_prune_meta {
-            if let Some(ent) = map.get(&k) {
-                if ent.active_stream_leases.load(Ordering::Acquire) == 0 {
-                    map.remove(&k);
-                    report.metadata_entries_pruned += 1;
-                }
+        for old in to_prune {
+            // By identity: an abort awaited above gives a new upload time to take the key.
+            let same = map.get(&old.key).is_some_and(|cur| Arc::ptr_eq(cur, &old));
+            if same && old.active_stream_leases.load(Ordering::Acquire) == 0 {
+                map.remove(&old.key);
+                report.metadata_entries_pruned += 1;
             }
         }
         report.metadata_entries_pruned += registry.prune_terminal_entries_locked(&mut map, false);
@@ -440,10 +503,20 @@ pub async fn run_janitor_sweep(
 
     // Sort oldest-first so both TTL checks and budget eviction drop oldest artifacts first.
     objects.sort_by_key(|o| o.last_modified);
+    // Except that objects whose delete failed go last (stable sort).
+    {
+        let failed = lock(&registry.janitor_state.failed_deletes);
+        objects.sort_by_key(|o| failed.rank(&o.key));
+    }
 
     let mut remaining = Vec::with_capacity(objects.len());
+    // TTL deletion lags by one URL lifetime, for URLs issued before a restart.
+    let expiry_now = chrono::Duration::from_std(jcfg.restart_grace)
+        .ok()
+        .and_then(|d| now_utc.checked_sub_signed(d))
+        .unwrap_or(now_utc);
     let fallback_cutoff =
-        now_utc - chrono::Duration::from_std(jcfg.fallback_r2_ttl).unwrap_or_default();
+        expiry_now - chrono::Duration::from_std(jcfg.fallback_r2_ttl).unwrap_or_default();
     // No stored expiry can lie further than the TTL ceiling (plus an upload session) after the
     // object was written, so anything older is expired without reading its metadata. This also
     // bounds how long a permanently unreadable object stays.
@@ -457,7 +530,7 @@ pub async fn run_janitor_sweep(
     .max(jcfg.fallback_r2_ttl);
     let ceiling_cutoff = chrono::Duration::from_std(max_lifetime)
         .ok()
-        .and_then(|d| now_utc.checked_sub_signed(d));
+        .and_then(|d| expiry_now.checked_sub_signed(d));
 
     let unknown = objects
         .iter()
@@ -469,6 +542,7 @@ pub async fn run_janitor_sweep(
         .collect();
     let mut reads = read_expiries(registry, unknown, &mut report).await;
     let mut redirect_protected = HashSet::new();
+    let mut delete_failures = 0;
 
     for obj in objects {
         if active_keys.contains(&obj.key) {
@@ -479,7 +553,7 @@ pub async fn run_janitor_sweep(
         // Expiry: in-memory metadata, then the object's `x-amz-meta-expires-at`, and the
         // fallback TTL only for an object that carries none.
         let expired = if let Some(&exp) = mem_exp_map.get(&obj.key) {
-            exp <= now_utc
+            exp <= expiry_now
         } else if ceiling_cutoff.is_some_and(|cutoff| obj.last_modified <= cutoff) {
             true
         } else {
@@ -490,7 +564,7 @@ pub async fn run_janitor_sweep(
             };
             match unreadable {
                 Ok(Some(read)) => match read.expires_at {
-                    Some(exp) => exp <= now_utc,
+                    Some(exp) => exp <= expiry_now,
                     None => obj.last_modified <= fallback_cutoff,
                 },
                 Ok(None) => continue,
@@ -519,10 +593,15 @@ pub async fn run_janitor_sweep(
                 remaining.push(obj);
                 continue;
             }
+            if delete_failures >= MAX_CONSECUTIVE_FAILURES {
+                report.r2_deletes_deferred += 1;
+                remaining.push(obj);
+                continue;
+            }
             report.r2_expired_deleted += 1;
             report.deleted_keys.push(obj.key.clone());
             if !dry_run {
-                if let Err(e) = delete_with_deadline(registry, &obj.key).await {
+                if let Err(e) = delete_counted(registry, &obj.key, &mut delete_failures).await {
                     report
                         .warnings
                         .push(format!("delete_object({}) failed: {e}", obj.key));
@@ -536,7 +615,7 @@ pub async fn run_janitor_sweep(
     }
     if report.r2_metadata_deferred > 0 {
         report.warnings.push(format!(
-            "stopped reading object metadata after {MAX_CONSECUTIVE_READ_FAILURES} failures in a row; {} objects not checked",
+            "stopped reading object metadata after {MAX_CONSECUTIVE_FAILURES} failures in a row; {} objects not checked",
             report.r2_metadata_deferred
         ));
     }
@@ -550,7 +629,7 @@ pub async fn run_janitor_sweep(
         remaining.clear();
     }
     for obj in remaining {
-        if total_bytes <= jcfg.max_r2_bytes {
+        if total_bytes <= jcfg.max_r2_bytes || delete_failures >= MAX_CONSECUTIVE_FAILURES {
             break;
         }
         if active_keys.contains(&obj.key) || !still_unpinned(registry, &obj.key, now_mono).await {
@@ -564,7 +643,7 @@ pub async fn run_janitor_sweep(
         report.r2_budget_evicted += 1;
         report.deleted_keys.push(obj.key.clone());
         if !dry_run {
-            if let Err(e) = delete_with_deadline(registry, &obj.key).await {
+            if let Err(e) = delete_counted(registry, &obj.key, &mut delete_failures).await {
                 total_bytes = total_bytes.saturating_add(obj.size_bytes);
                 report
                     .warnings
@@ -581,23 +660,40 @@ pub async fn run_janitor_sweep(
     let mp_cutoff =
         now_utc - chrono::Duration::from_std(jcfg.multipart_abort_age).unwrap_or_default();
     match registry.store.list_multipart_uploads().await {
-        Ok(uploads) => {
+        Ok(mut uploads) => {
+            {
+                let mut failed = lock(&registry.janitor_state.failed_aborts);
+                let listed: HashSet<String> = uploads.iter().map(|u| u.upload_id.clone()).collect();
+                failed.at.retain(|id, _| listed.contains(id));
+                uploads.sort_by_key(|u| failed.rank(&u.upload_id));
+            }
+            let mut abort_failures = 0;
             for up in uploads {
                 if up.initiated <= mp_cutoff
                     && !active_keys.contains(&up.key)
                     && still_unpinned(registry, &up.key, now_mono).await
                 {
+                    if abort_failures >= MAX_CONSECUTIVE_FAILURES {
+                        report.r2_deletes_deferred += 1;
+                        continue;
+                    }
                     report.r2_multipart_aborted += 1;
                     if !dry_run {
-                        if let Err(e) = registry
+                        let abort = registry
                             .store
-                            .abort_multipart_upload(&up.key, &up.upload_id)
-                            .await
-                        {
-                            report.warnings.push(format!(
-                                "abort_multipart({} / {}) failed: {e}",
-                                up.key, up.upload_id
-                            ));
+                            .abort_multipart_upload(&up.key, &up.upload_id);
+                        let result = with_deadline(abort).await;
+                        lock(&registry.janitor_state.failed_aborts)
+                            .note(&up.upload_id, result.is_ok());
+                        match result {
+                            Ok(()) => abort_failures = 0,
+                            Err(e) => {
+                                abort_failures += 1;
+                                report.warnings.push(format!(
+                                    "abort_multipart({} / {}) failed: {e}",
+                                    up.key, up.upload_id
+                                ));
+                            }
                         }
                     }
                 }
@@ -608,6 +704,12 @@ pub async fn run_janitor_sweep(
                 .warnings
                 .push(format!("list_multipart_uploads failed: {e}"));
         }
+    }
+    if report.r2_deletes_deferred > 0 {
+        report.warnings.push(format!(
+            "stopped deleting after {MAX_CONSECUTIVE_FAILURES} failures in a row; {} deletes not sent",
+            report.r2_deletes_deferred
+        ));
     }
 
     if report.r2_metadata_unreadable > 0 {

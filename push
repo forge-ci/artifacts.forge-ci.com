@@ -5,7 +5,7 @@ import os
 import sys
 from pathlib import Path
 
-PROOFT = "git+https://github.com/forge-ci/prooft@a129070b29dfc05fddd4efe39fb151e584c03451"
+PROOFT = "git+https://github.com/forge-ci/prooft@1a869b3b1afafdad73b5661acc7eb3a1611ebc29"
 
 env = dict(os.environ)
 if "SOLDR_REMOTE_BUILD" not in env and (Path.home() / ".soldr" / "forge-ci-account.json").is_file():

@@ -54,6 +54,11 @@ pub struct JanitorState {
     redirect_grants: Mutex<HashMap<String, Instant>>,
     /// `x-amz-meta-expires-at` already read, per object version (`key`, `last_modified`).
     expiry_cache: Mutex<HashMap<String, CachedExpiry>>,
+    /// Keys whose last metadata read failed; they are read after all others.
+    failed_reads: Mutex<HashSet<String>>,
+    /// When each key was last uploaded, kept apart from the registry entry, which a
+    /// concurrent spool sweep may prune while an R2 pass is still running.
+    commits: Mutex<HashMap<String, Instant>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -68,6 +73,8 @@ impl Default for JanitorState {
             started: Instant::now(),
             redirect_grants: Mutex::default(),
             expiry_cache: Mutex::default(),
+            failed_reads: Mutex::default(),
+            commits: Mutex::default(),
         }
     }
 }
@@ -83,6 +90,30 @@ impl JanitorState {
             .unwrap_or_else(|e| e.into_inner());
         let cur = grants.entry(key.to_string()).or_insert(end);
         *cur = (*cur).max(end);
+    }
+
+    /// Record that an upload of `key` has reached R2.
+    pub(crate) fn record_commit(&self, key: &str) {
+        let now = Instant::now();
+        let mut commits = self.commits.lock().unwrap_or_else(|e| e.into_inner());
+        // Far longer than any pass; only bounds the map.
+        commits.retain(|_, at| now.duration_since(*at) < COMMIT_MEMORY);
+        commits.insert(key.to_string(), now);
+    }
+
+    fn committed_since(&self, key: &str, since: Instant) -> bool {
+        self.commits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .is_some_and(|at| *at >= since)
+    }
+
+    fn read_failed_before(&self, key: &str) -> bool {
+        self.failed_reads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(key)
     }
 
     fn redirect_open(&self, key: &str) -> bool {
@@ -108,54 +139,105 @@ impl JanitorState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|k, c| versions.get(k.as_str()) == Some(&c.last_modified));
+        self.failed_reads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k| versions.contains_key(k.as_str()));
     }
 }
 
 /// Unreadable objects named individually per pass; the counters cover the rest.
 const MAX_UNREADABLE_WARNINGS: usize = 10;
 
-/// The object's stored expiry, read with `HEAD` at most once per object version.
-/// `Ok(None)` means the object is gone.
-async fn stored_expiry(
-    registry: &ArtifactRegistry,
-    obj: &ObjectListItem,
-    report: &mut JanitorReport,
-) -> Result<Option<CachedExpiry>, StoreError> {
-    let cached = registry
-        .janitor_state
-        .expiry_cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&obj.key)
-        .copied();
-    if cached.is_some() {
-        return Ok(cached);
-    }
-    report.r2_metadata_reads += 1;
-    let Some(head) = registry.store.head_object(&obj.key).await? else {
-        return Ok(None);
-    };
-    let read = CachedExpiry {
-        last_modified: obj.last_modified,
-        expires_at: head.expires_at,
-    };
+/// Deadline for one `HEAD` or `DELETE`; the HTTP client's own is sized for uploads.
+const R2_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// After this many failed reads in a row, a pass stops reading metadata.
+const MAX_CONSECUTIVE_READ_FAILURES: usize = 3;
+
+const COMMIT_MEMORY: Duration = Duration::from_secs(24 * 3600);
+
+fn cached_expiry(registry: &ArtifactRegistry, key: &str) -> Option<CachedExpiry> {
     registry
         .janitor_state
         .expiry_cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(obj.key.clone(), read);
-    Ok(Some(read))
+        .get(key)
+        .copied()
 }
 
-/// Fresh pin check right before a delete: the pass's snapshot is as old as the pass itself.
-/// A `Ready` entry that was not `Ready` when the pass began (same spool) holds a newer upload
-/// than the one that was listed.
-async fn still_unpinned(
+type ExpiryRead = Result<Option<CachedExpiry>, String>;
+
+/// Read the stored expiry of each object, with `HEAD` at most once per object version.
+/// `Ok(None)` means the object is gone; an object without a result was not read because
+/// too many reads in a row had failed.
+async fn read_expiries(
     registry: &ArtifactRegistry,
-    key: &str,
-    ready_at_start: &HashMap<String, String>,
-) -> bool {
+    mut objects: Vec<&ObjectListItem>,
+    report: &mut JanitorReport,
+) -> HashMap<String, ExpiryRead> {
+    let state = &registry.janitor_state;
+    // Stable, so still oldest-first: keys that failed before must not use up the failures.
+    objects.sort_by_key(|o| state.read_failed_before(&o.key));
+    let mut reads = HashMap::new();
+    let mut failures_in_a_row = 0;
+    for obj in objects {
+        if let Some(hit) = cached_expiry(registry, &obj.key) {
+            reads.insert(obj.key.clone(), Ok(Some(hit)));
+            continue;
+        }
+        if failures_in_a_row >= MAX_CONSECUTIVE_READ_FAILURES {
+            continue;
+        }
+        report.r2_metadata_reads += 1;
+        let head =
+            tokio::time::timeout(R2_CALL_TIMEOUT, registry.store.head_object(&obj.key)).await;
+        let read = match head {
+            Ok(Ok(head)) => Ok(head.map(|h| CachedExpiry {
+                last_modified: obj.last_modified,
+                expires_at: h.expires_at,
+            })),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err(format!("no reply in {}s", R2_CALL_TIMEOUT.as_secs())),
+        };
+        let mut failed = state.failed_reads.lock().unwrap_or_else(|e| e.into_inner());
+        match &read {
+            Ok(found) => {
+                failures_in_a_row = 0;
+                failed.remove(&obj.key);
+                if let Some(found) = found {
+                    state
+                        .expiry_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(obj.key.clone(), *found);
+                }
+            }
+            Err(_) => {
+                failures_in_a_row += 1;
+                failed.insert(obj.key.clone());
+            }
+        }
+        drop(failed);
+        reads.insert(obj.key.clone(), read);
+    }
+    reads
+}
+
+async fn delete_with_deadline(registry: &ArtifactRegistry, key: &str) -> Result<(), String> {
+    match tokio::time::timeout(R2_CALL_TIMEOUT, registry.store.delete_object(key)).await {
+        Ok(result) => result.map_err(|e| e.to_string()),
+        Err(_) => Err(format!("no reply in {}s", R2_CALL_TIMEOUT.as_secs())),
+    }
+}
+
+/// Fresh check right before a delete: the pass's snapshot is as old as the pass itself. A key
+/// uploaded since the pass began holds a newer object than the one that was listed.
+async fn still_unpinned(registry: &ArtifactRegistry, key: &str, pass_started: Instant) -> bool {
+    if registry.janitor_state.committed_since(key, pass_started) {
+        return false;
+    }
     let map = registry.entries.read().await;
     let Some(ent) = map.get(key) else {
         return true;
@@ -164,11 +246,10 @@ async fn still_unpinned(
         return false;
     }
     let phase = ent.state.lock().unwrap_or_else(|e| e.into_inner()).phase;
-    match phase {
-        ArtifactPhase::Pending | ArtifactPhase::Uploading | ArtifactPhase::Committing => false,
-        ArtifactPhase::Ready => ready_at_start.get(key) == Some(&ent.spool_id),
-        ArtifactPhase::Failed => true,
-    }
+    !matches!(
+        phase,
+        ArtifactPhase::Pending | ArtifactPhase::Uploading | ArtifactPhase::Committing
+    )
 }
 
 /// Drop the metadata of a deleted object, unless a new upload has taken the key meanwhile.
@@ -200,12 +281,15 @@ pub struct JanitorReport {
     /// `HEAD` requests this pass sent to read object expiry.
     #[serde(default)]
     pub r2_metadata_reads: usize,
+    /// Objects not read this pass because reads had started failing.
+    #[serde(default)]
+    pub r2_metadata_deferred: usize,
     /// Objects kept because their expiry could not be read.
     #[serde(default)]
     pub r2_metadata_unreadable: usize,
     #[serde(default)]
     pub r2_metadata_unreadable_bytes: u64,
-    /// Objects budget eviction passed over because a presigned download URL is still valid.
+    /// Objects kept, expired or over budget, because a presigned download URL is still valid.
     #[serde(default)]
     pub r2_redirect_protected: usize,
     /// Over budget, but eviction is suspended for `restart_grace`.
@@ -334,7 +418,6 @@ pub async fn run_janitor_sweep(
     // later in the pass is recognised as new by `still_unpinned`.
     let mut active_keys = HashSet::new();
     let mut mem_exp_map = HashMap::new();
-    let mut ready_at_start = HashMap::new();
     for (k, ent) in registry.entries.read().await.iter() {
         let st = ent.state.lock().unwrap_or_else(|e| e.into_inner());
         let pinned = matches!(
@@ -347,7 +430,6 @@ pub async fn run_janitor_sweep(
         // Only a `Ready` entry describes the object in R2; a failed re-upload does not.
         if st.phase == ArtifactPhase::Ready {
             mem_exp_map.insert(k.clone(), st.expires_at);
-            ready_at_start.insert(k.clone(), ent.spool_id.clone());
         }
     }
 
@@ -377,6 +459,17 @@ pub async fn run_janitor_sweep(
         .ok()
         .and_then(|d| now_utc.checked_sub_signed(d));
 
+    let unknown = objects
+        .iter()
+        .filter(|o| {
+            !active_keys.contains(&o.key)
+                && !mem_exp_map.contains_key(&o.key)
+                && !ceiling_cutoff.is_some_and(|cutoff| o.last_modified <= cutoff)
+        })
+        .collect();
+    let mut reads = read_expiries(registry, unknown, &mut report).await;
+    let mut redirect_protected = HashSet::new();
+
     for obj in objects {
         if active_keys.contains(&obj.key) {
             remaining.push(obj);
@@ -390,30 +483,46 @@ pub async fn run_janitor_sweep(
         } else if ceiling_cutoff.is_some_and(|cutoff| obj.last_modified <= cutoff) {
             true
         } else {
-            match stored_expiry(registry, &obj, &mut report).await {
+            let unreadable = match reads.remove(&obj.key) {
+                Some(Ok(found)) => Ok(found),
+                Some(Err(e)) => Err(Some(e)),
+                None => Err(None),
+            };
+            match unreadable {
                 Ok(Some(read)) => match read.expires_at {
                     Some(exp) => exp <= now_utc,
                     None => obj.last_modified <= fallback_cutoff,
                 },
                 Ok(None) => continue,
-                Err(e) => {
-                    report.r2_metadata_unreadable += 1;
-                    report.r2_metadata_unreadable_bytes += obj.size_bytes;
-                    if report.r2_metadata_unreadable <= MAX_UNREADABLE_WARNINGS {
-                        report
-                            .warnings
-                            .push(format!("head_object({}) failed, kept: {e}", obj.key));
+                Err(error) => {
+                    if error.is_some() || registry.janitor_state.read_failed_before(&obj.key) {
+                        report.r2_metadata_unreadable += 1;
+                        report.r2_metadata_unreadable_bytes += obj.size_bytes;
+                    } else {
+                        report.r2_metadata_deferred += 1;
+                    }
+                    if let Some(e) = error {
+                        if report.warnings.len() < MAX_UNREADABLE_WARNINGS {
+                            report
+                                .warnings
+                                .push(format!("head_object({}) failed, kept: {e}", obj.key));
+                        }
                     }
                     false
                 }
             }
         };
 
-        if expired && still_unpinned(registry, &obj.key, &ready_at_start).await {
+        if expired && still_unpinned(registry, &obj.key, now_mono).await {
+            if registry.janitor_state.redirect_open(&obj.key) {
+                redirect_protected.insert(obj.key.clone());
+                remaining.push(obj);
+                continue;
+            }
             report.r2_expired_deleted += 1;
             report.deleted_keys.push(obj.key.clone());
             if !dry_run {
-                if let Err(e) = registry.store.delete_object(&obj.key).await {
+                if let Err(e) = delete_with_deadline(registry, &obj.key).await {
                     report
                         .warnings
                         .push(format!("delete_object({}) failed: {e}", obj.key));
@@ -424,6 +533,12 @@ pub async fn run_janitor_sweep(
         } else {
             remaining.push(obj);
         }
+    }
+    if report.r2_metadata_deferred > 0 {
+        report.warnings.push(format!(
+            "stopped reading object metadata after {MAX_CONSECUTIVE_READ_FAILURES} failures in a row; {} objects not checked",
+            report.r2_metadata_deferred
+        ));
     }
 
     // Enforce R2 total byte budget (oldest-first eviction).
@@ -438,20 +553,18 @@ pub async fn run_janitor_sweep(
         if total_bytes <= jcfg.max_r2_bytes {
             break;
         }
-        if active_keys.contains(&obj.key)
-            || !still_unpinned(registry, &obj.key, &ready_at_start).await
-        {
+        if active_keys.contains(&obj.key) || !still_unpinned(registry, &obj.key, now_mono).await {
             continue;
         }
         if registry.janitor_state.redirect_open(&obj.key) {
-            report.r2_redirect_protected += 1;
+            redirect_protected.insert(obj.key.clone());
             continue;
         }
         total_bytes = total_bytes.saturating_sub(obj.size_bytes);
         report.r2_budget_evicted += 1;
         report.deleted_keys.push(obj.key.clone());
         if !dry_run {
-            if let Err(e) = registry.store.delete_object(&obj.key).await {
+            if let Err(e) = delete_with_deadline(registry, &obj.key).await {
                 total_bytes = total_bytes.saturating_add(obj.size_bytes);
                 report
                     .warnings
@@ -462,6 +575,7 @@ pub async fn run_janitor_sweep(
         }
     }
     report.r2_bytes_after = total_bytes;
+    report.r2_redirect_protected = redirect_protected.len();
 
     // 3. Abort orphaned incomplete S3 multipart uploads older than `multipart_abort_age`.
     let mp_cutoff =
@@ -471,7 +585,7 @@ pub async fn run_janitor_sweep(
             for up in uploads {
                 if up.initiated <= mp_cutoff
                     && !active_keys.contains(&up.key)
-                    && still_unpinned(registry, &up.key, &ready_at_start).await
+                    && still_unpinned(registry, &up.key, now_mono).await
                 {
                     report.r2_multipart_aborted += 1;
                     if !dry_run {

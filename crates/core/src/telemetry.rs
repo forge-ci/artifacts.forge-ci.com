@@ -231,6 +231,7 @@ impl ServiceStats {
                 report.r2_bytes_before = prev.report.r2_bytes_before;
                 report.r2_bytes_after = prev.report.r2_bytes_after;
                 report.r2_metadata_reads = prev.report.r2_metadata_reads;
+                report.r2_metadata_deferred = prev.report.r2_metadata_deferred;
                 report.r2_metadata_unreadable = prev.report.r2_metadata_unreadable;
                 report.r2_metadata_unreadable_bytes = prev.report.r2_metadata_unreadable_bytes;
                 report.r2_redirect_protected = prev.report.r2_redirect_protected;

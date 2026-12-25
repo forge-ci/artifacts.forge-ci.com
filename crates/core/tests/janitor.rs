@@ -27,6 +27,12 @@ struct HookStore {
     head_calls: AtomicUsize,
     upload_after_list: AtomicBool,
     upload_on_delete: AtomicBool,
+    /// Forget the re-uploaded entry again, as a concurrent spool sweep may.
+    prune_after_upload: AtomicBool,
+    hang_head: AtomicBool,
+    hang_delete: AtomicBool,
+    /// Run a budget pass while the URL is being signed.
+    sweep_on_presign: AtomicBool,
     registry: OnceLock<Arc<ArtifactRegistry>>,
 }
 
@@ -77,14 +83,24 @@ impl ObjectStore for HookStore {
     }
     async fn head_object(&self, key: &str) -> Result<Option<ObjectHead>, StoreError> {
         self.head_calls.fetch_add(1, Ordering::SeqCst);
-        if self.fail_head.load(Ordering::SeqCst) {
+        if self.hang_head.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        if self.fail_head.load(Ordering::SeqCst) || key.contains("broken") {
             return Err(StoreError::Injected("HEAD 503".into()));
         }
         self.inner.head_object(key).await
     }
     async fn delete_object(&self, key: &str) -> Result<(), StoreError> {
         if key != KEY && self.upload_on_delete.swap(false, Ordering::SeqCst) {
-            upload(self.registry.get().unwrap(), KEY, b"fresh").await;
+            let registry = self.registry.get().unwrap();
+            upload(registry, KEY, b"fresh").await;
+            if self.prune_after_upload.load(Ordering::SeqCst) {
+                registry.entries.write().await.remove(KEY);
+            }
+        }
+        if self.hang_delete.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
         }
         self.inner.delete_object(key).await
     }
@@ -102,6 +118,18 @@ impl ObjectStore for HookStore {
         self.inner.abort_multipart_upload(key, upload_id).await
     }
     fn presign_get_url(&self, key: &str, secs: u64) -> Result<String, StoreError> {
+        if self.sweep_on_presign.swap(false, Ordering::SeqCst) {
+            let registry = self.registry.get().unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(sweep(registry, 0));
+                });
+            });
+        }
         self.inner.presign_get_url(key, secs)
     }
     fn presign_upload_part_url(
@@ -139,6 +167,10 @@ async fn setup() -> (Arc<ArtifactRegistry>, Arc<HookStore>, tempfile::TempDir) {
         head_calls: AtomicUsize::new(0),
         upload_after_list: AtomicBool::new(false),
         upload_on_delete: AtomicBool::new(false),
+        prune_after_upload: AtomicBool::new(false),
+        hang_head: AtomicBool::new(false),
+        hang_delete: AtomicBool::new(false),
+        sweep_on_presign: AtomicBool::new(false),
         registry: OnceLock::new(),
     });
     let config = RegistryConfig {
@@ -299,4 +331,79 @@ async fn budget_eviction_waits_out_the_restart_grace() {
     assert!(store.inner.get_bytes(KEY).is_some());
     assert!(report.r2_budget_deferred);
     assert_eq!(report.r2_bytes_after, 100);
+}
+
+#[tokio::test]
+async fn expired_object_with_an_open_redirect_is_kept() {
+    let (registry, store, _dir) = setup().await;
+    seed(&store, KEY, 2, 22);
+    registry.resolve_download(KEY, None).await.unwrap();
+    // The artifact's lifetime ends while the URL is still valid.
+    registry.entries.write().await.remove(KEY);
+    seed(&store, KEY, 3, -1);
+    sweep(&registry, u64::MAX).await;
+    assert!(store.inner.get_bytes(KEY).is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn redirect_is_recorded_before_the_url_is_signed() {
+    let (registry, store, _dir) = setup().await;
+    seed(&store, KEY, 2, 22);
+    store.sweep_on_presign.store(true, Ordering::SeqCst);
+    registry.resolve_download(KEY, None).await.unwrap();
+    assert!(store.inner.get_bytes(KEY).is_some(), "resolve");
+    store.sweep_on_presign.store(true, Ordering::SeqCst);
+    seed(&store, OTHER, 2, 22);
+    registry.acquire_lease_reservation(OTHER).await.unwrap();
+    assert!(store.inner.get_bytes(OTHER).is_some(), "lease");
+}
+
+#[tokio::test(start_paused = true)]
+async fn hanging_metadata_reads_stop_and_budget_eviction_still_runs() {
+    let (registry, store, _dir) = setup().await;
+    for i in 0..10 {
+        seed(&store, &format!("repo/run/{i}.tar"), 2, 22);
+    }
+    store.hang_head.store(true, Ordering::SeqCst);
+    tokio::time::timeout(std::time::Duration::from_secs(60), sweep(&registry, 0))
+        .await
+        .expect("pass is stuck on metadata reads");
+    assert_eq!(store.head_calls.load(Ordering::SeqCst), 3);
+    assert!(store.inner.is_empty(), "budget not enforced");
+}
+
+#[tokio::test(start_paused = true)]
+async fn hanging_delete_is_timed_out() {
+    let (registry, store, _dir) = setup().await;
+    seed(&store, KEY, 80, -8);
+    store.hang_delete.store(true, Ordering::SeqCst);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        sweep(&registry, u64::MAX),
+    )
+    .await
+    .expect("pass is stuck on DELETE");
+}
+
+#[tokio::test]
+async fn unreadable_objects_do_not_starve_later_metadata_reads() {
+    let (registry, store, _dir) = setup().await;
+    for i in 0..5 {
+        seed(&store, &format!("repo/run/broken-{i}.tar"), 30, 40);
+    }
+    seed(&store, KEY, 2, -1);
+    sweep(&registry, u64::MAX).await;
+    sweep(&registry, u64::MAX).await;
+    assert!(store.inner.get_bytes(KEY).is_none());
+}
+
+#[tokio::test]
+async fn upload_during_the_pass_survives_even_if_its_entry_is_pruned() {
+    let (registry, store, _dir) = setup().await;
+    seed(&store, OTHER, 40, -16);
+    seed(&store, KEY, 30, 10);
+    store.upload_on_delete.store(true, Ordering::SeqCst);
+    store.prune_after_upload.store(true, Ordering::SeqCst);
+    sweep(&registry, 0).await;
+    assert_eq!(store.inner.get_bytes(KEY).as_deref(), Some(&b"fresh"[..]));
 }

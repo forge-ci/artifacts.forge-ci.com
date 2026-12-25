@@ -1493,6 +1493,7 @@ impl ArtifactRegistry {
     }
 
     fn mark_entry_ready(&self, entry: &Arc<ArtifactEntry>, total_bytes: u64, digest_hex: &str) {
+        self.janitor_state.record_commit(&entry.key);
         {
             let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
             st.phase = ArtifactPhase::Ready;
@@ -3256,11 +3257,12 @@ impl ArtifactRegistry {
                 let size_bytes = st.final_size.unwrap_or(st.written_bytes);
                 let sha256 = st.sha256.clone();
                 drop(st);
+                // Before signing: the janitor must never see a URL without its grant.
+                self.janitor_state
+                    .grant_redirect(&entry.key, self.config.presign_ttl_secs);
                 let url = self
                     .store
                     .presign_get_url(&entry.key, self.config.presign_ttl_secs)?;
-                self.janitor_state
-                    .grant_redirect(&entry.key, self.config.presign_ttl_secs);
                 self.metrics
                     .r2_redirects_served
                     .fetch_add(1, Ordering::Relaxed);
@@ -3333,11 +3335,12 @@ impl ArtifactRegistry {
                     let sha256 = st.sha256.clone();
                     drop(st);
                     entry.maybe_unlink_spool();
+                    // Before signing: the janitor must never see a URL without its grant.
+                    self.janitor_state
+                        .grant_redirect(&entry.key, self.config.presign_ttl_secs);
                     let url = self
                         .store
                         .presign_get_url(&entry.key, self.config.presign_ttl_secs)?;
-                    self.janitor_state
-                        .grant_redirect(&entry.key, self.config.presign_ttl_secs);
                     self.metrics
                         .r2_redirects_served
                         .fetch_add(1, Ordering::Relaxed);

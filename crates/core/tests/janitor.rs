@@ -1,0 +1,302 @@
+//! Janitor lifetime rules (issue #25): real expiry before the fallback TTL, open presigned
+//! redirects, pins re-checked before each delete, and visible metadata-read failures.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use chrono::{DateTime, Duration, Utc};
+use forge_artifacts_core::memory_store::InMemoryObjectStore;
+use forge_artifacts_core::r2::{
+    MultipartUploadInfo, ObjectHead, ObjectListItem, ObjectStore, StoreError,
+};
+use forge_artifacts_core::{run_janitor_sweep, ArtifactRegistry, JanitorConfig, RegistryConfig};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
+
+const KEY: &str = "repo/run/a.tar";
+const OTHER: &str = "repo/run/b.tar";
+
+/// `InMemoryObjectStore` with a failing / counted HEAD and a one-shot upload that lands right
+/// after the janitor has listed the bucket.
+struct HookStore {
+    inner: InMemoryObjectStore,
+    fail_head: AtomicBool,
+    head_calls: AtomicUsize,
+    upload_after_list: AtomicBool,
+    upload_on_delete: AtomicBool,
+    registry: OnceLock<Arc<ArtifactRegistry>>,
+}
+
+#[async_trait]
+impl ObjectStore for HookStore {
+    async fn put_file(
+        &self,
+        key: &str,
+        path: &Path,
+        size: u64,
+        content_type: &str,
+        sha256: &str,
+        expires_at: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .put_file(key, path, size, content_type, sha256, expires_at)
+            .await
+    }
+    async fn create_multipart_upload(
+        &self,
+        key: &str,
+        content_type: &str,
+        sha256: Option<&str>,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<String, StoreError> {
+        self.inner
+            .create_multipart_upload(key, content_type, sha256, expires_at)
+            .await
+    }
+    async fn upload_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        number: u32,
+        data: Bytes,
+    ) -> Result<String, StoreError> {
+        self.inner.upload_part(key, upload_id, number, data).await
+    }
+    async fn complete_multipart_upload(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: Vec<(u32, String)>,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .complete_multipart_upload(key, upload_id, parts)
+            .await
+    }
+    async fn head_object(&self, key: &str) -> Result<Option<ObjectHead>, StoreError> {
+        self.head_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_head.load(Ordering::SeqCst) {
+            return Err(StoreError::Injected("HEAD 503".into()));
+        }
+        self.inner.head_object(key).await
+    }
+    async fn delete_object(&self, key: &str) -> Result<(), StoreError> {
+        if key != KEY && self.upload_on_delete.swap(false, Ordering::SeqCst) {
+            upload(self.registry.get().unwrap(), KEY, b"fresh").await;
+        }
+        self.inner.delete_object(key).await
+    }
+    async fn list_objects(&self, prefix: Option<&str>) -> Result<Vec<ObjectListItem>, StoreError> {
+        let listed = self.inner.list_objects(prefix).await?;
+        if self.upload_after_list.swap(false, Ordering::SeqCst) {
+            upload(self.registry.get().unwrap(), KEY, b"fresh").await;
+        }
+        Ok(listed)
+    }
+    async fn list_multipart_uploads(&self) -> Result<Vec<MultipartUploadInfo>, StoreError> {
+        self.inner.list_multipart_uploads().await
+    }
+    async fn abort_multipart_upload(&self, key: &str, upload_id: &str) -> Result<(), StoreError> {
+        self.inner.abort_multipart_upload(key, upload_id).await
+    }
+    fn presign_get_url(&self, key: &str, secs: u64) -> Result<String, StoreError> {
+        self.inner.presign_get_url(key, secs)
+    }
+    fn presign_upload_part_url(
+        &self,
+        key: &str,
+        upload_id: &str,
+        number: u32,
+        secs: u64,
+    ) -> Result<String, StoreError> {
+        self.inner
+            .presign_upload_part_url(key, upload_id, number, secs)
+    }
+}
+
+async fn upload(registry: &ArtifactRegistry, key: &str, bytes: &[u8]) {
+    let (entry, mut file, guard) = registry
+        .begin_upload(key, None, Some(bytes.len() as u64), None, None, None)
+        .await
+        .unwrap();
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    file.write_all(bytes).await.unwrap();
+    entry.state.lock().unwrap().written_bytes = bytes.len() as u64;
+    registry
+        .finish_upload(&entry, file, hasher, guard)
+        .await
+        .unwrap();
+}
+
+async fn setup() -> (Arc<ArtifactRegistry>, Arc<HookStore>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(HookStore {
+        inner: InMemoryObjectStore::default(),
+        fail_head: AtomicBool::new(false),
+        head_calls: AtomicUsize::new(0),
+        upload_after_list: AtomicBool::new(false),
+        upload_on_delete: AtomicBool::new(false),
+        registry: OnceLock::new(),
+    });
+    let config = RegistryConfig {
+        spool_dir: dir.path().to_path_buf(),
+        ..Default::default()
+    };
+    let registry = Arc::new(ArtifactRegistry::new(config, store.clone()).await.unwrap());
+    let _ = store.registry.set(registry.clone());
+    (registry, store, dir)
+}
+
+/// Seed an R2 object with no in-memory entry.
+fn seed(store: &HookStore, key: &str, age_hours: i64, expires_in_hours: i64) {
+    let now = Utc::now();
+    store.inner.insert_raw(
+        key,
+        vec![7; 100],
+        "0".repeat(64),
+        now - Duration::hours(age_hours),
+        now + Duration::hours(expires_in_hours),
+    );
+}
+
+async fn sweep(registry: &ArtifactRegistry, max_r2_bytes: u64) {
+    let jcfg = JanitorConfig {
+        max_r2_bytes,
+        ..Default::default()
+    };
+    run_janitor_sweep(registry, &jcfg, false, true)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn unexpired_long_ttl_artifact_survives_past_the_fallback_ttl() {
+    let (registry, store, _dir) = setup().await;
+    seed(&store, KEY, 25, 47);
+    sweep(&registry, u64::MAX).await;
+    assert!(store.inner.get_bytes(KEY).is_some());
+}
+
+#[tokio::test]
+async fn failed_metadata_read_keeps_the_object() {
+    let (registry, store, _dir) = setup().await;
+    seed(&store, KEY, 25, 47);
+    store.fail_head.store(true, Ordering::SeqCst);
+    sweep(&registry, u64::MAX).await;
+    assert!(store.inner.get_bytes(KEY).is_some());
+}
+
+#[tokio::test]
+async fn unreadable_object_stays_reported_after_a_spool_sweep() {
+    let (registry, store, _dir) = setup().await;
+    seed(&store, KEY, 25, 47);
+    store.fail_head.store(true, Ordering::SeqCst);
+    sweep(&registry, u64::MAX).await;
+    run_janitor_sweep(&registry, &JanitorConfig::default(), false, false)
+        .await
+        .unwrap();
+    let snap = registry.stats.last_janitor_snapshot().unwrap();
+    assert!(snap.report.warnings.iter().any(|w| w.contains(KEY)));
+}
+
+#[tokio::test]
+async fn open_download_redirect_is_not_evicted_for_budget() {
+    let (registry, store, _dir) = setup().await;
+    seed(&store, KEY, 2, 22);
+    seed(&store, OTHER, 1, 23);
+    registry.resolve_download(KEY, None).await.unwrap();
+    sweep(&registry, 100).await;
+    assert!(
+        store.inner.get_bytes(KEY).is_some(),
+        "redirected key evicted"
+    );
+    assert!(
+        store.inner.get_bytes(OTHER).is_none(),
+        "budget not enforced"
+    );
+}
+
+#[tokio::test]
+async fn open_lease_redirect_is_not_evicted_for_budget() {
+    let (registry, store, _dir) = setup().await;
+    seed(&store, KEY, 2, 22);
+    registry.acquire_lease_reservation(KEY).await.unwrap();
+    sweep(&registry, 0).await;
+    assert!(store.inner.get_bytes(KEY).is_some());
+}
+
+#[tokio::test]
+async fn key_uploaded_again_during_the_pass_is_not_expired() {
+    let (registry, store, _dir) = setup().await;
+    // OTHER is older, so it is deleted first; KEY is uploaded again while that runs.
+    seed(&store, OTHER, 40, -16);
+    seed(&store, KEY, 30, -6);
+    store.upload_on_delete.store(true, Ordering::SeqCst);
+    sweep(&registry, u64::MAX).await;
+    assert_eq!(store.inner.get_bytes(KEY).as_deref(), Some(&b"fresh"[..]));
+    assert!(registry.entries.read().await.contains_key(KEY));
+}
+
+#[tokio::test]
+async fn key_uploaded_again_during_the_pass_is_not_evicted_for_budget() {
+    let (registry, store, _dir) = setup().await;
+    seed(&store, KEY, 2, 22);
+    store.upload_after_list.store(true, Ordering::SeqCst);
+    sweep(&registry, 0).await;
+    assert_eq!(store.inner.get_bytes(KEY).as_deref(), Some(&b"fresh"[..]));
+}
+
+#[tokio::test]
+async fn stored_expiry_is_read_once_per_object_version() {
+    let (registry, store, _dir) = setup().await;
+    seed(&store, KEY, 25, 47);
+    sweep(&registry, u64::MAX).await;
+    sweep(&registry, u64::MAX).await;
+    assert_eq!(store.head_calls.load(Ordering::SeqCst), 1);
+    // Replaced object: the cached expiry is not reused.
+    seed(&store, KEY, 26, -1);
+    sweep(&registry, u64::MAX).await;
+    assert_eq!(store.head_calls.load(Ordering::SeqCst), 2);
+    assert!(store.inner.get_bytes(KEY).is_none());
+}
+
+#[tokio::test]
+async fn past_the_ttl_ceiling_an_object_is_deleted_without_a_metadata_read() {
+    let (registry, store, _dir) = setup().await;
+    seed(&store, KEY, 74, -2);
+    store.fail_head.store(true, Ordering::SeqCst);
+    sweep(&registry, u64::MAX).await;
+    assert!(store.inner.get_bytes(KEY).is_none());
+    assert_eq!(store.head_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn unreadable_objects_are_counted() {
+    let (registry, store, _dir) = setup().await;
+    seed(&store, KEY, 25, 47);
+    store.fail_head.store(true, Ordering::SeqCst);
+    sweep(&registry, u64::MAX).await;
+    let report = registry.stats.last_janitor_snapshot().unwrap().report;
+    assert_eq!(report.r2_metadata_unreadable, 1);
+    assert_eq!(report.r2_metadata_unreadable_bytes, 100);
+}
+
+#[tokio::test]
+async fn budget_eviction_waits_out_the_restart_grace() {
+    let (registry, store, _dir) = setup().await;
+    seed(&store, KEY, 2, 22);
+    let jcfg = JanitorConfig {
+        max_r2_bytes: 0,
+        restart_grace: std::time::Duration::from_secs(900),
+        ..Default::default()
+    };
+    let report = run_janitor_sweep(&registry, &jcfg, false, true)
+        .await
+        .unwrap();
+    assert!(store.inner.get_bytes(KEY).is_some());
+    assert!(report.r2_budget_deferred);
+    assert_eq!(report.r2_bytes_after, 100);
+}

@@ -20,6 +20,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use crate::janitor::JanitorState;
 use crate::protocol::{
     clamp_ttl, validate_artifact_key, validate_artifact_prefix, validate_sha256_hex, ArtifactPhase,
     ByteRange, DeletePrefixResponse, DirectR2CompleteRequest, DirectR2InitRequest,
@@ -704,6 +705,8 @@ pub struct ArtifactRegistry {
     pub store: Arc<dyn ObjectStore>,
     pub metrics: Arc<ArtifactMetrics>,
     pub stats: Arc<ServiceStats>,
+    /// Redirect grants and metadata the R2 janitor keeps between passes.
+    pub janitor_state: JanitorState,
     /// Global semaphore bounding total concurrent in-flight R2 `UploadPart` / `put_file` buffers
     /// across all concurrent upload sessions so peak server RAM stays strictly bounded.
     pub global_r2_part_semaphore: Arc<Semaphore>,
@@ -730,6 +733,7 @@ impl ArtifactRegistry {
             store,
             metrics: Arc::new(ArtifactMetrics::new_default()),
             stats: Arc::new(ServiceStats::new()),
+            janitor_state: JanitorState::default(),
             global_r2_part_semaphore: Arc::new(Semaphore::new(max_global_parts)),
         })
     }
@@ -3255,6 +3259,8 @@ impl ArtifactRegistry {
                 let url = self
                     .store
                     .presign_get_url(&entry.key, self.config.presign_ttl_secs)?;
+                self.janitor_state
+                    .grant_redirect(&entry.key, self.config.presign_ttl_secs);
                 self.metrics
                     .r2_redirects_served
                     .fetch_add(1, Ordering::Relaxed);
@@ -3330,6 +3336,8 @@ impl ArtifactRegistry {
                     let url = self
                         .store
                         .presign_get_url(&entry.key, self.config.presign_ttl_secs)?;
+                    self.janitor_state
+                        .grant_redirect(&entry.key, self.config.presign_ttl_secs);
                     self.metrics
                         .r2_redirects_served
                         .fetch_add(1, Ordering::Relaxed);

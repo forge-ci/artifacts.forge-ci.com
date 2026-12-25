@@ -230,6 +230,13 @@ impl ServiceStats {
                 report.r2_objects_scanned = prev.report.r2_objects_scanned;
                 report.r2_bytes_before = prev.report.r2_bytes_before;
                 report.r2_bytes_after = prev.report.r2_bytes_after;
+                report.r2_metadata_reads = prev.report.r2_metadata_reads;
+                report.r2_metadata_unreadable = prev.report.r2_metadata_unreadable;
+                report.r2_metadata_unreadable_bytes = prev.report.r2_metadata_unreadable_bytes;
+                report.r2_redirect_protected = prev.report.r2_redirect_protected;
+                report.r2_budget_deferred = prev.report.r2_budget_deferred;
+                // Only the R2 pass warns; a spool sweep must not clear the alert seconds later.
+                report.warnings = prev.report.warnings.clone();
             }
         }
         *guard = Some(JanitorSnapshot {

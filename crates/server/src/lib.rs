@@ -426,6 +426,17 @@ async fn handle_metrics(State(state): State<AppState>, headers: HeaderMap) -> Re
         "forge_artifacts_r2_objects_scanned {r2_objects_scanned}"
     );
 
+    let r2_unreadable = summary
+        .last_janitor_sweep
+        .as_ref()
+        .map_or(0, |s| s.report.r2_metadata_unreadable);
+    let _ = writeln!(out, "# HELP forge_artifacts_r2_metadata_unreadable R2 objects kept by the last janitor sweep because their expiry could not be read.");
+    let _ = writeln!(out, "# TYPE forge_artifacts_r2_metadata_unreadable gauge");
+    let _ = writeln!(
+        out,
+        "forge_artifacts_r2_metadata_unreadable {r2_unreadable}"
+    );
+
     let _ = writeln!(
         out,
         "# HELP forge_artifacts_alerts_active Number of currently active SLO alerts."

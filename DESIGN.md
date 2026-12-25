@@ -126,6 +126,8 @@ flowchart LR
   2. **R2 Aggressive Janitor (every 5 min + on-demand API):**
      - Deletes expired objects past their TTL (default **24 hours**, hard max **72 hours**).
      - Enforces `max_r2_bytes` cap (default **8 GiB** to keep comfortably inside the 10 GiB R2 free tier), evicting oldest-first.
+     - Expiry is the object's own `x-amz-meta-expires-at` (read once per object version); the fallback TTL applies only to objects without it. A failed read keeps the object and is counted and alerted; past the TTL ceiling plus one upload session it is deleted without a read.
+     - Budget eviction skips keys with a still-valid presigned download URL, and is suspended for one URL lifetime after a restart (the grants are in memory). Pins are checked again right before each delete.
      - Lists and aborts incomplete S3 multipart uploads older than **1 hour** so crashed uploads never leak hidden storage.
   3. **R2 Native Bucket Lifecycle Policy (Defense in Depth):**
      - Bucket-level rule: expire all objects after 3 days + abort incomplete multipart uploads after 1 day.

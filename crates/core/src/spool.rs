@@ -20,7 +20,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::janitor::JanitorState;
+use crate::janitor::{JanitorState, R2_CALL_TIMEOUT};
 use crate::protocol::{
     clamp_ttl, validate_artifact_key, validate_artifact_prefix, validate_sha256_hex, ArtifactPhase,
     ByteRange, DeletePrefixResponse, DirectR2CompleteRequest, DirectR2InitRequest,
@@ -534,8 +534,17 @@ impl ArtifactEntry {
             self.maybe_unlink_spool();
         }
         if let Some(r2_uid) = r2_mp {
-            if let Err(e) = self.store.abort_multipart_upload(&self.key, &r2_uid).await {
-                warn!(key = %self.key, upload_id = %r2_uid, error = %e, "failed to abort R2 multipart upload");
+            // The spool sweep waits here. An abort given up on is retried by the R2 pass, which
+            // aborts old incomplete uploads.
+            let abort = self.store.abort_multipart_upload(&self.key, &r2_uid);
+            match tokio::time::timeout(R2_CALL_TIMEOUT, abort).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    warn!(key = %self.key, upload_id = %r2_uid, error = %e, "failed to abort R2 multipart upload");
+                }
+                Err(_) => {
+                    warn!(key = %self.key, upload_id = %r2_uid, "R2 multipart abort timed out");
+                }
             }
         }
     }

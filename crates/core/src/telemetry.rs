@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::janitor::JanitorReport;
+use crate::r2::StoreError;
 
 /// Spool disk utilization warning threshold (percentage).
 pub const SPOOL_DISK_HIGH_THRESHOLD_PCT: f64 = 75.0;
@@ -147,6 +148,11 @@ pub struct AdminSummaryResponse {
     pub r2_ttl_secs: u64,
     pub counters: CountersSnapshot,
     pub last_janitor_sweep: Option<JanitorSnapshot>,
+    /// Unlike the sweep report, which every spool sweep refreshes, these describe R2 passes only.
+    #[serde(default)]
+    pub r2_last_success_unix: Option<u64>,
+    #[serde(default)]
+    pub r2_last_error: Option<String>,
     pub alerts: Vec<ServiceAlert>,
 }
 
@@ -166,6 +172,10 @@ pub struct ServiceStats {
     pub direct_r2_bytes_uploaded: AtomicU64,
     pub direct_r2_fallbacks_to_relay: AtomicU64,
     pub last_janitor_sweep: RwLock<Option<JanitorSnapshot>>,
+    /// End of the last R2 pass that succeeded (Unix seconds, 0 = never).
+    pub r2_last_success_unix: AtomicU64,
+    /// Error of the latest R2 pass, if it failed.
+    pub r2_last_error: RwLock<Option<String>>,
     pub disk_usage_override: RwLock<Option<DiskUsage>>,
     pub process_rss_override: RwLock<Option<Option<u64>>>,
 }
@@ -192,6 +202,8 @@ impl ServiceStats {
             direct_r2_bytes_uploaded: AtomicU64::new(0),
             direct_r2_fallbacks_to_relay: AtomicU64::new(0),
             last_janitor_sweep: RwLock::new(None),
+            r2_last_success_unix: AtomicU64::new(0),
+            r2_last_error: RwLock::new(None),
             disk_usage_override: RwLock::new(None),
             process_rss_override: RwLock::new(None),
         }
@@ -217,6 +229,30 @@ impl ServiceStats {
         }
     }
 
+    /// Record the outcome of one R2 pass (not of a spool sweep or a dry run).
+    pub fn record_r2_pass(&self, error: Option<&StoreError>) {
+        let mut last_error = self
+            .r2_last_error
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *last_error = error.map(ToString::to_string);
+        if error.is_none() {
+            self.r2_last_success_unix
+                .store(unix_now(), Ordering::Relaxed);
+        }
+    }
+
+    pub fn r2_last_success(&self) -> Option<u64> {
+        Some(self.r2_last_success_unix.load(Ordering::Relaxed)).filter(|t| *t > 0)
+    }
+
+    pub fn r2_last_error(&self) -> Option<String> {
+        self.r2_last_error
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// Record the latest janitor sweep snapshot.
     /// When `include_r2` is `false` (frequent local spool-only sweep), preserve R2 byte & object
     /// gauges from the previous R2 sweep so dashboard telemetry and budget alerts never flap to 0.
@@ -231,6 +267,7 @@ impl ServiceStats {
                 report.r2_bytes_before = prev.report.r2_bytes_before;
                 report.r2_bytes_after = prev.report.r2_bytes_after;
                 report.r2_metadata_reads = prev.report.r2_metadata_reads;
+                report.r2_deletes_deferred = prev.report.r2_deletes_deferred;
                 report.r2_metadata_deferred = prev.report.r2_metadata_deferred;
                 report.r2_metadata_unreadable = prev.report.r2_metadata_unreadable;
                 report.r2_metadata_unreadable_bytes = prev.report.r2_metadata_unreadable_bytes;

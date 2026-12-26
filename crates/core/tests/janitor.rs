@@ -10,7 +10,8 @@ use bytes::Bytes;
 use chrono::{DateTime, Duration, Utc};
 use forge_artifacts_core::memory_store::InMemoryObjectStore;
 use forge_artifacts_core::r2::{
-    MultipartUploadInfo, ObjectHead, ObjectListItem, ObjectStore, StoreError,
+    MultipartUploadInfo, ObjectHead, ObjectListItem, ObjectStore, R2Config, R2ObjectStore,
+    StoreError,
 };
 use forge_artifacts_core::{run_janitor_sweep, ArtifactRegistry, JanitorConfig, RegistryConfig};
 use sha2::{Digest, Sha256};
@@ -33,6 +34,10 @@ struct HookStore {
     hang_delete: AtomicBool,
     /// Run a budget pass while the URL is being signed.
     sweep_on_presign: AtomicBool,
+    /// Register `KEY` afresh while the sweep waits for a multipart abort.
+    register_on_abort: AtomicBool,
+    hang_abort: AtomicBool,
+    delete_calls: AtomicUsize,
     registry: OnceLock<Arc<ArtifactRegistry>>,
 }
 
@@ -102,6 +107,10 @@ impl ObjectStore for HookStore {
         if self.hang_delete.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
+        self.delete_calls.fetch_add(1, Ordering::SeqCst);
+        if key.contains("stuck") {
+            return Err(StoreError::Injected("DELETE 503".into()));
+        }
         self.inner.delete_object(key).await
     }
     async fn list_objects(&self, prefix: Option<&str>) -> Result<Vec<ObjectListItem>, StoreError> {
@@ -115,6 +124,17 @@ impl ObjectStore for HookStore {
         self.inner.list_multipart_uploads().await
     }
     async fn abort_multipart_upload(&self, key: &str, upload_id: &str) -> Result<(), StoreError> {
+        if self.hang_abort.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        if self.register_on_abort.swap(false, Ordering::SeqCst) {
+            self.registry
+                .get()
+                .unwrap()
+                .register(KEY, None, None, None, None)
+                .await
+                .unwrap();
+        }
         self.inner.abort_multipart_upload(key, upload_id).await
     }
     fn presign_get_url(&self, key: &str, secs: u64) -> Result<String, StoreError> {
@@ -160,6 +180,12 @@ async fn upload(registry: &ArtifactRegistry, key: &str, bytes: &[u8]) {
 }
 
 async fn setup() -> (Arc<ArtifactRegistry>, Arc<HookStore>, tempfile::TempDir) {
+    setup_with(|_| {}).await
+}
+
+async fn setup_with(
+    configure: impl FnOnce(&mut RegistryConfig),
+) -> (Arc<ArtifactRegistry>, Arc<HookStore>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(HookStore {
         inner: InMemoryObjectStore::default(),
@@ -171,12 +197,16 @@ async fn setup() -> (Arc<ArtifactRegistry>, Arc<HookStore>, tempfile::TempDir) {
         hang_head: AtomicBool::new(false),
         hang_delete: AtomicBool::new(false),
         sweep_on_presign: AtomicBool::new(false),
+        register_on_abort: AtomicBool::new(false),
+        hang_abort: AtomicBool::new(false),
+        delete_calls: AtomicUsize::new(0),
         registry: OnceLock::new(),
     });
-    let config = RegistryConfig {
+    let mut config = RegistryConfig {
         spool_dir: dir.path().to_path_buf(),
         ..Default::default()
     };
+    configure(&mut config);
     let registry = Arc::new(ArtifactRegistry::new(config, store.clone()).await.unwrap());
     let _ = store.registry.set(registry.clone());
     (registry, store, dir)
@@ -406,4 +436,145 @@ async fn upload_during_the_pass_survives_even_if_its_entry_is_pruned() {
     store.prune_after_upload.store(true, Ordering::SeqCst);
     sweep(&registry, 0).await;
     assert_eq!(store.inner.get_bytes(KEY).as_deref(), Some(&b"fresh"[..]));
+}
+
+/// A direct-to-R2 session the next spool sweep will fail, aborting its multipart upload.
+async fn stalled_direct_upload() -> (Arc<ArtifactRegistry>, Arc<HookStore>, tempfile::TempDir) {
+    let (registry, store, dir) = setup_with(|cfg| {
+        cfg.direct_r2_min_bytes = 1;
+        cfg.direct_r2_session_timeout = std::time::Duration::ZERO;
+    })
+    .await;
+    let request = serde_json::from_value(serde_json::json!({ "size_bytes": 100 })).unwrap();
+    registry
+        .init_direct_r2_upload(OTHER, request)
+        .await
+        .unwrap();
+    (registry, store, dir)
+}
+
+async fn spool_sweep(registry: &ArtifactRegistry) {
+    let jcfg = JanitorConfig {
+        failed_metadata_retention: std::time::Duration::ZERO,
+        ..Default::default()
+    };
+    run_janitor_sweep(registry, &jcfg, false, false)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn upload_that_replaces_a_key_during_the_sweep_keeps_its_entry() {
+    let (registry, store, _dir) = stalled_direct_upload().await;
+    let old = registry
+        .register(KEY, None, None, None, None)
+        .await
+        .unwrap();
+    old.mark_failed("test");
+    store.register_on_abort.store(true, Ordering::SeqCst);
+    spool_sweep(&registry).await;
+    assert!(registry.entries.read().await.contains_key(KEY));
+}
+
+#[tokio::test(start_paused = true)]
+async fn hanging_multipart_abort_does_not_hold_up_the_spool_sweep() {
+    let (registry, store, _dir) = stalled_direct_upload().await;
+    store.hang_abort.store(true, Ordering::SeqCst);
+    tokio::time::timeout(std::time::Duration::from_secs(60), spool_sweep(&registry))
+        .await
+        .expect("spool sweep is stuck on the abort");
+}
+
+#[tokio::test]
+async fn delete_stops_after_three_failures_in_a_row() {
+    let (registry, store, _dir) = setup().await;
+    for i in 0..6 {
+        seed(&store, &format!("repo/run/stuck-{i}.tar"), 80, -8);
+    }
+    sweep(&registry, u64::MAX).await;
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 3);
+    sweep(&registry, 0).await;
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 6);
+}
+
+#[tokio::test]
+async fn undeletable_objects_do_not_block_other_deletes() {
+    let (registry, store, _dir) = setup().await;
+    for i in 0..4 {
+        seed(&store, &format!("repo/run/stuck-{i}.tar"), 80, -8);
+    }
+    seed(&store, KEY, 79, -7);
+    sweep(&registry, u64::MAX).await;
+    sweep(&registry, u64::MAX).await;
+    assert!(store.inner.get_bytes(KEY).is_none());
+}
+
+#[tokio::test]
+async fn keys_that_failed_before_are_rotated() {
+    let (registry, store, _dir) = setup().await;
+    for i in 0..3 {
+        seed(&store, &format!("repo/run/broken-{i}.tar"), 40, 30);
+    }
+    seed(&store, KEY, 30, -1);
+    // An outage long enough that KEY has failed once too.
+    store.fail_head.store(true, Ordering::SeqCst);
+    sweep(&registry, u64::MAX).await;
+    sweep(&registry, u64::MAX).await;
+    store.fail_head.store(false, Ordering::SeqCst);
+    sweep(&registry, u64::MAX).await;
+    assert!(store.inner.get_bytes(KEY).is_none());
+}
+
+#[tokio::test]
+async fn recently_expired_objects_wait_out_one_url_lifetime() {
+    let (registry, store, _dir) = setup().await;
+    let now = Utc::now();
+    for (key, expired_secs_ago) in [(KEY, 60), (OTHER, 1000)] {
+        store.inner.insert_raw(
+            key,
+            vec![7; 100],
+            "0".repeat(64),
+            now - Duration::hours(2),
+            now - Duration::seconds(expired_secs_ago),
+        );
+    }
+    let jcfg = JanitorConfig {
+        restart_grace: std::time::Duration::from_secs(900),
+        ..Default::default()
+    };
+    run_janitor_sweep(&registry, &jcfg, false, true)
+        .await
+        .unwrap();
+    assert!(
+        store.inner.get_bytes(KEY).is_some(),
+        "URL may still be open"
+    );
+    assert!(store.inner.get_bytes(OTHER).is_none());
+}
+
+#[tokio::test]
+async fn hanging_list_page_is_timed_out() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let silent = tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            held.push(listener.accept().await.unwrap());
+        }
+    });
+    let store = R2ObjectStore::new(R2Config {
+        endpoint: format!("http://{addr}"),
+        bucket: "b".into(),
+        access_key_id: "a".into(),
+        secret_access_key: "s".into(),
+        region: "auto".into(),
+    })
+    .unwrap()
+    .with_list_page_timeout(std::time::Duration::from_millis(200));
+    let limit = std::time::Duration::from_secs(5);
+    let objects = tokio::time::timeout(limit, store.list_objects(None)).await;
+    assert!(objects.expect("LIST objects is stuck").is_err());
+    let uploads = tokio::time::timeout(limit, store.list_multipart_uploads()).await;
+    assert!(uploads.expect("LIST uploads is stuck").is_err());
+    silent.abort();
 }

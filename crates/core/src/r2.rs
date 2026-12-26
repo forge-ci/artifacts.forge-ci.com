@@ -24,6 +24,9 @@ pub const MULTIPART_PART_SIZE: usize = 8 * 1024 * 1024;
 /// Safety cap on S3 `ListMultipartUploads` pagination pages per sweep.
 const MAX_LIST_MULTIPART_PAGES: usize = 100;
 
+/// Default deadline for one page of a `LIST` call.
+const LIST_PAGE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// AWS SigV4 unreserved characters: A-Z a-z 0-9 - _ . ~
 const AWS_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -146,6 +149,7 @@ pub struct R2ObjectStore {
     cfg: R2Config,
     host: String,
     http: Client,
+    list_page_timeout: Duration,
 }
 
 impl R2ObjectStore {
@@ -171,7 +175,41 @@ impl R2ObjectStore {
             cfg: R2Config { endpoint, ..cfg },
             host,
             http,
+            list_page_timeout: LIST_PAGE_TIMEOUT,
         })
+    }
+
+    /// Deadline for one page of a `LIST` call.
+    pub fn with_list_page_timeout(mut self, limit: Duration) -> Self {
+        self.list_page_timeout = limit;
+        self
+    }
+
+    /// Fetch one `LIST` page: status and body, within the page deadline.
+    async fn list_page(
+        &self,
+        uri: &str,
+        query: &[(String, String)],
+    ) -> Result<(u16, String), StoreError> {
+        let page = async {
+            let resp = self
+                .send_signed(reqwest::Method::GET, uri, query, &[], Vec::new())
+                .await?;
+            let status = resp.status().as_u16();
+            let body = resp
+                .text()
+                .await
+                .map_err(|e| StoreError::Http(e.to_string()))?;
+            Ok::<_, StoreError>((status, body))
+        };
+        tokio::time::timeout(self.list_page_timeout, page)
+            .await
+            .map_err(|_| {
+                StoreError::Http(format!(
+                    "LIST page: no reply in {:?}",
+                    self.list_page_timeout
+                ))
+            })?
     }
 
     fn canonical_uri(&self, key: Option<&str>) -> String {
@@ -397,14 +435,7 @@ impl R2ObjectStore {
             if let Some(ref um) = upload_id_marker {
                 query.push(("upload-id-marker".into(), um.clone()));
             }
-            let resp = self
-                .send_signed(reqwest::Method::GET, &uri, &query, &[], Vec::new())
-                .await?;
-            let status = resp.status().as_u16();
-            let body = resp
-                .text()
-                .await
-                .map_err(|e| StoreError::Http(e.to_string()))?;
+            let (status, body) = self.list_page(&uri, &query).await?;
             if !(200..300).contains(&status) {
                 return Err(StoreError::S3Status { status, body });
             }
@@ -664,14 +695,7 @@ impl ObjectStore for R2ObjectStore {
             if let Some(ref token) = continuation {
                 query.push(("continuation-token".into(), token.clone()));
             }
-            let resp = self
-                .send_signed(reqwest::Method::GET, &uri, &query, &[], Vec::new())
-                .await?;
-            let status = resp.status().as_u16();
-            let body = resp
-                .text()
-                .await
-                .map_err(|e| StoreError::Http(e.to_string()))?;
+            let (status, body) = self.list_page(&uri, &query).await?;
             if !(200..300).contains(&status) {
                 return Err(StoreError::S3Status { status, body });
             }

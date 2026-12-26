@@ -40,6 +40,7 @@ pub struct InMemoryObjectStore {
     pub multipart_uploads: Mutex<Vec<MultipartUploadInfo>>,
     pub active_multiparts: Mutex<HashMap<String, InMemoryMultipartState>>,
     pub fail_next_puts: AtomicUsize,
+    pub fail_next_lists: AtomicUsize,
     pub fail_next_upload_parts: AtomicUsize,
     pub put_delay_ms: Mutex<u64>,
     pub upload_part_delay_ms: Mutex<u64>,
@@ -68,6 +69,7 @@ impl InMemoryObjectStore {
             multipart_uploads: Mutex::new(Vec::new()),
             active_multiparts: Mutex::new(HashMap::new()),
             fail_next_puts: AtomicUsize::new(0),
+            fail_next_lists: AtomicUsize::new(0),
             fail_next_upload_parts: AtomicUsize::new(0),
             put_delay_ms: Mutex::new(0),
             upload_part_delay_ms: Mutex::new(0),
@@ -396,6 +398,13 @@ impl ObjectStore for InMemoryObjectStore {
         let delay_ms = *self.list_delay_ms.lock().unwrap();
         if delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        if self
+            .fail_next_lists
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(StoreError::Injected("simulated LIST 503".into()));
         }
         let map = self.objects.lock().unwrap();
         let mut out = Vec::new();

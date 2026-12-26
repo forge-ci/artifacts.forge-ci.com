@@ -91,6 +91,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         fallback_r2_ttl: Duration::from_secs(env_u64("FALLBACK_R2_TTL_SECS", 24 * 3600)),
         multipart_abort_age: Duration::from_secs(env_u64("MULTIPART_ABORT_AGE_SECS", 3600)),
         failed_metadata_retention: Duration::from_secs(env_u64("FAILED_RETENTION_SECS", 600)),
+        restart_grace: Duration::from_secs(registry_cfg.presign_ttl_secs.clamp(60, 7 * 24 * 3600)),
     };
 
     let upload_csv = env_csv_pair("ARTIFACTS_UPLOAD_TOKENS", "ARTIFACTS_UPLOAD_TOKEN");

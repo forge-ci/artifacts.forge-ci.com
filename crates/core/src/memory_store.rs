@@ -43,6 +43,7 @@ pub struct InMemoryObjectStore {
     pub fail_next_upload_parts: AtomicUsize,
     pub put_delay_ms: Mutex<u64>,
     pub upload_part_delay_ms: Mutex<u64>,
+    pub list_delay_ms: Mutex<u64>,
     pub put_calls: AtomicUsize,
     pub create_multipart_calls: AtomicUsize,
     pub upload_part_calls: AtomicUsize,
@@ -70,6 +71,7 @@ impl InMemoryObjectStore {
             fail_next_upload_parts: AtomicUsize::new(0),
             put_delay_ms: Mutex::new(0),
             upload_part_delay_ms: Mutex::new(0),
+            list_delay_ms: Mutex::new(0),
             put_calls: AtomicUsize::new(0),
             create_multipart_calls: AtomicUsize::new(0),
             upload_part_calls: AtomicUsize::new(0),
@@ -91,6 +93,10 @@ impl InMemoryObjectStore {
 
     pub fn set_upload_part_delay(&self, delay: Duration) {
         *self.upload_part_delay_ms.lock().unwrap() = delay.as_millis() as u64;
+    }
+
+    pub fn set_list_delay(&self, delay: Duration) {
+        *self.list_delay_ms.lock().unwrap() = delay.as_millis() as u64;
     }
 
     pub fn set_fail_next_puts(&self, n: usize) {
@@ -387,6 +393,10 @@ impl ObjectStore for InMemoryObjectStore {
     }
 
     async fn list_objects(&self, prefix: Option<&str>) -> Result<Vec<ObjectListItem>, StoreError> {
+        let delay_ms = *self.list_delay_ms.lock().unwrap();
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
         let map = self.objects.lock().unwrap();
         let mut out = Vec::new();
         for (k, o) in map.iter() {

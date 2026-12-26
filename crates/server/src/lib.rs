@@ -426,6 +426,17 @@ async fn handle_metrics(State(state): State<AppState>, headers: HeaderMap) -> Re
         "forge_artifacts_r2_objects_scanned {r2_objects_scanned}"
     );
 
+    let r2_unreadable = summary
+        .last_janitor_sweep
+        .as_ref()
+        .map_or(0, |s| s.report.r2_metadata_unreadable);
+    let _ = writeln!(out, "# HELP forge_artifacts_r2_metadata_unreadable R2 objects kept by the last janitor sweep because their expiry could not be read.");
+    let _ = writeln!(out, "# TYPE forge_artifacts_r2_metadata_unreadable gauge");
+    let _ = writeln!(
+        out,
+        "forge_artifacts_r2_metadata_unreadable {r2_unreadable}"
+    );
+
     let _ = writeln!(
         out,
         "# HELP forge_artifacts_alerts_active Number of currently active SLO alerts."
@@ -1460,6 +1471,19 @@ pub fn spawn_background_janitor(state: AppState) -> oneshot::Sender<()> {
             "background aggressive janitor started"
         );
 
+        // The R2 pass runs in its own task, so a slow or hanging R2 never holds up the spool sweep.
+        let r2_state = state.clone();
+        let r2_task = tokio::spawn(async move {
+            loop {
+                r2_tick.tick().await;
+                if let Err(e) =
+                    run_janitor_sweep(&r2_state.registry, &r2_state.janitor, false, true).await
+                {
+                    warn!(error = %e, "R2 janitor sweep failed");
+                }
+            }
+        });
+
         loop {
             tokio::select! {
                 _ = &mut rx => {
@@ -1471,13 +1495,9 @@ pub fn spawn_background_janitor(state: AppState) -> oneshot::Sender<()> {
                         warn!(error = %e, "spool janitor sweep failed");
                     }
                 }
-                _ = r2_tick.tick() => {
-                    if let Err(e) = run_janitor_sweep(&state.registry, &state.janitor, false, true).await {
-                        warn!(error = %e, "R2 janitor sweep failed");
-                    }
-                }
             }
         }
+        r2_task.abort();
     });
     tx
 }

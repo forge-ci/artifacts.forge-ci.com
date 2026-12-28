@@ -102,6 +102,13 @@ impl TestHarness {
             .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("spool"))
             .count()
     }
+
+    async fn wait_until_spool_empty(&self) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while self.spool_file_count() != 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
 }
 
 fn deterministic_payload(len: usize) -> Vec<u8> {
@@ -153,7 +160,7 @@ async fn adv_01_slow_trickle_chunked_upload_stalls_fast_downloader() {
         .map(Bytes::copy_from_slice)
         .collect();
     tx.send(Ok(chunks[0].clone())).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
 
     let dl_client = h.http.clone();
     let dl_url = h.url(&format!("/v1/artifacts/{key}"));
@@ -171,7 +178,7 @@ async fn adv_01_slow_trickle_chunked_upload_stalls_fast_downloader() {
 
     // Slowly trickle remaining chunks so downloader MUST stall repeatedly.
     for chunk in &chunks[1..] {
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(8)).await;
         tx.send(Ok(chunk.clone())).await.unwrap();
     }
     drop(tx);
@@ -189,7 +196,7 @@ async fn adv_01_slow_trickle_chunked_upload_stalls_fast_downloader() {
     assert_eq!(m.active_stream_leases, 0);
 
     // Wait briefly for async spool unlink after last lease dropped.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.wait_until_spool_empty().await;
     assert_eq!(
         h.spool_file_count(),
         0,
@@ -267,8 +274,8 @@ async fn adv_02_downloader_joins_before_first_byte_pending_to_uploading() {
         resp.bytes().await.unwrap()
     });
 
-    // Wait 120ms before uploader even starts PUT!
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    // Wait 40ms before uploader even starts PUT!
+    tokio::time::sleep(Duration::from_millis(40)).await;
 
     let up_resp = h
         .http
@@ -322,7 +329,7 @@ async fn adv_03_thundering_herd_10_staggered_concurrent_downloaders() {
         let store = h.store.clone();
         let exp = expected_sha.clone();
         dl_tasks.push(tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(i * 25)).await;
+            tokio::time::sleep(Duration::from_millis(i * 8)).await;
             let resp = c.get(&u).send().await.unwrap();
             match resp.status() {
                 StatusCode::OK => {
@@ -340,7 +347,7 @@ async fn adv_03_thundering_herd_10_staggered_concurrent_downloaders() {
     }
 
     for chunk in &chunks[1..] {
-        tokio::time::sleep(Duration::from_millis(12)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
         tx.send(Ok(chunk.clone())).await.unwrap();
     }
     drop(tx);
@@ -349,7 +356,7 @@ async fn adv_03_thundering_herd_10_staggered_concurrent_downloaders() {
     for t in dl_tasks {
         t.await.unwrap();
     }
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.wait_until_spool_empty().await;
     assert_eq!(h.state.registry.metrics_snapshot().active_stream_leases, 0);
     assert_eq!(h.spool_file_count(), 0);
 }
@@ -418,7 +425,7 @@ async fn adv_04_slow_downloader_does_not_block_uploader_and_pins_spool() {
     assert_eq!(h.state.registry.metrics_snapshot().active_stream_leases, 1);
 
     // Pause, then let slow reader drain the full 12 MiB cleanly.
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
     assert_eq!(h.spool_file_count(), 1);
     while let Some(chunk) = slow_stream.next().await {
         slow_buf.extend_from_slice(&chunk.unwrap());
@@ -428,12 +435,7 @@ async fn adv_04_slow_downloader_does_not_block_uploader_and_pins_spool() {
 
     // Once slow reader finishes & drops guard, spool MUST unlink!
     drop(slow_stream);
-    for _ in 0..20 {
-        if h.spool_file_count() == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    h.wait_until_spool_empty().await;
     assert_eq!(h.state.registry.metrics_snapshot().active_stream_leases, 0);
     assert_eq!(h.spool_file_count(), 0);
 }
@@ -492,7 +494,7 @@ async fn adv_05_mid_stream_uploader_crash_aborts_stalled_downloaders() {
         .await
         .unwrap();
     assert_eq!(after.status(), StatusCode::GONE);
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.wait_until_spool_empty().await;
     assert_eq!(h.spool_file_count(), 0);
 }
 
@@ -514,7 +516,7 @@ async fn adv_06_sha256_corruption_rejected_and_never_committed() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert!(h.store.is_empty());
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.wait_until_spool_empty().await;
     assert_eq!(h.spool_file_count(), 0);
 }
 
@@ -539,7 +541,7 @@ async fn adv_07_size_mismatch_rejected() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     assert!(h.store.is_empty());
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.wait_until_spool_empty().await;
     assert_eq!(h.spool_file_count(), 0);
 }
 
@@ -611,12 +613,7 @@ async fn adv_08_janitor_vs_active_lease_no_use_after_delete() {
     assert_eq!(sha256_hex(&got), expected_sha);
 
     drop(dl_stream);
-    for _ in 0..20 {
-        if h.spool_file_count() == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    h.wait_until_spool_empty().await;
     assert_eq!(h.spool_file_count(), 0);
 }
 
@@ -684,7 +681,7 @@ async fn adv_09_downloader_abrupt_disconnect_releases_raii_lease() {
 #[tokio::test]
 async fn adv_10_committing_to_ready_boundary_hammer_no_enoent() {
     let h = TestHarness::start(|_, _| {}).await;
-    h.store.set_put_delay(Duration::from_millis(150));
+    h.store.set_put_delay(Duration::from_millis(80));
 
     let payload = deterministic_payload(64 * 1024);
     let expected_sha = sha256_hex(&payload);
@@ -702,7 +699,7 @@ async fn adv_10_committing_to_ready_boundary_hammer_no_enoent() {
             .unwrap()
     });
 
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    tokio::time::sleep(Duration::from_millis(15)).await;
 
     let mut tasks = Vec::new();
     for i in 0..30u64 {
@@ -710,7 +707,7 @@ async fn adv_10_committing_to_ready_boundary_hammer_no_enoent() {
         let u = h.url(&format!("/v1/artifacts/{key}"));
         let exp = expected_sha.clone();
         tasks.push(tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(i * 8)).await;
+            tokio::time::sleep(Duration::from_millis(i * 4)).await;
             let resp = c.get(&u).send().await.unwrap();
             match resp.status() {
                 StatusCode::OK => {
@@ -738,7 +735,7 @@ async fn adv_10_committing_to_ready_boundary_hammer_no_enoent() {
         streams > 0 && redirects > 0,
         "expected mix of streams ({streams}) and redirects ({redirects})"
     );
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.wait_until_spool_empty().await;
     assert_eq!(h.spool_file_count(), 0);
 }
 
@@ -2796,7 +2793,7 @@ async fn adv_25_stream_through_r2_multipart_during_ingest_retry_and_abort_on_fai
         rcfg.r2_max_concurrent_parts = 3;
         rcfg.r2_commit_retries = 3;
         rcfg.r2_commit_retry_backoff = Duration::from_millis(10);
-        rcfg.upload_stall_timeout = Duration::from_millis(150);
+        rcfg.upload_stall_timeout = Duration::from_millis(50);
     })
     .await;
 
@@ -3023,7 +3020,7 @@ async fn adv_25_stream_through_r2_multipart_during_ingest_retry_and_abort_on_fai
     assert_eq!(s0.status(), StatusCode::OK);
     assert_eq!(h.store.active_multipart_count(), 1);
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(Duration::from_millis(70)).await;
     let aborts_before_janitor = h
         .store
         .abort_multipart_calls
@@ -3525,9 +3522,14 @@ async fn adv_28_terminal_metadata_pruning_and_process_rss_slo_alerts() {
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
-    // Wait briefly for async spool unlinks, then ensure terminal entries are capped at <= 3
-    // (opportunistic pruning during uploads + explicit prune keeps active entries untouched).
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Wait briefly for async spool unlinks of the 6 completed artifacts
+    // (`uploading_key` still holds 1 active spool file), then ensure terminal entries
+    // are capped at <= 3 (opportunistic pruning during uploads + explicit prune keeps
+    // active entries untouched).
+    let unlink_deadline = Instant::now() + Duration::from_millis(100);
+    while h.spool_file_count() > 1 && Instant::now() < unlink_deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let _ = h.state.registry.prune_terminal_entries().await;
     {
         let map = h.state.registry.entries.read().await;

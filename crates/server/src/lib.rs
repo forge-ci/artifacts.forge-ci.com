@@ -39,6 +39,13 @@ struct ErrorBody {
     code: &'static str,
 }
 
+#[derive(Debug, Serialize)]
+struct OffsetMismatchBody {
+    error: &'static str,
+    code: &'static str,
+    expected_offset: u64,
+}
+
 fn error_response(status: StatusCode, code: &'static str, msg: impl Into<String>) -> Response {
     (
         status,
@@ -59,11 +66,11 @@ fn spool_err_to_response(err: SpoolError) -> Response {
             expected_offset, ..
         } => (
             StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "error": "offset mismatch",
-                "code": "offset_mismatch",
-                "expected_offset": expected_offset,
-            })),
+            Json(OffsetMismatchBody {
+                error: "offset mismatch",
+                code: "offset_mismatch",
+                expected_offset,
+            }),
         )
             .into_response(),
         SpoolError::UploadFailed(m) => error_response(StatusCode::GONE, "upload_failed", m),

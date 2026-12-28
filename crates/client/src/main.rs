@@ -9,6 +9,7 @@ use forge_artifact::{
     DEFAULT_LOCAL_CACHE_MAX_BYTES, DEFAULT_LOCAL_CACHE_TTL_SECS, DEFAULT_MAX_IN_FLIGHT_CHUNKS,
     DEFAULT_UPLOAD_CHUNK_SIZE, DEFAULT_ZSTD_LEVEL,
 };
+use forge_artifacts_core::EnvKey;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -31,57 +32,57 @@ enum Command {
     Daemon {
         #[arg(
             long,
-            env = "FORGE_ARTIFACT_DAEMON_BIND",
+            env = EnvKey::ForgeArtifactDaemonBind.name(),
             default_value = "127.0.0.1:7891"
         )]
         bind: SocketAddr,
         #[arg(
             long,
-            env = "FORGE_ARTIFACT_CACHE_URL",
+            env = EnvKey::ForgeArtifactCacheUrl.name(),
             default_value = "https://artifacts.forge-ci.com"
         )]
         upstream_url: String,
-        #[arg(long, env = "FORGE_ARTIFACT_UPLOAD_TOKEN", default_value = "")]
+        #[arg(long, env = EnvKey::ForgeArtifactUploadToken.name(), default_value = "")]
         upload_token: String,
-        #[arg(long, env = "FORGE_ARTIFACT_UPLOAD_TOKEN_FILE")]
+        #[arg(long, env = EnvKey::ForgeArtifactUploadTokenFile.name())]
         upload_token_file: Option<PathBuf>,
         #[arg(
             long,
-            env = "FORGE_ARTIFACT_SPOOL_DIR",
+            env = EnvKey::ForgeArtifactSpoolDir.name(),
             default_value = "/var/cache/forge-artifact-uploader"
         )]
         spool_dir: PathBuf,
-        #[arg(long, env = "FORGE_ARTIFACT_MAX_CONCURRENT", default_value_t = 3)]
+        #[arg(long, env = EnvKey::ForgeArtifactMaxConcurrent.name(), default_value_t = 3)]
         max_concurrent_uploads: usize,
-        #[arg(long, env = "FORGE_ARTIFACT_MAX_SPOOL_BYTES", default_value_t = 20 * 1024 * 1024 * 1024)]
+        #[arg(long, env = EnvKey::ForgeArtifactMaxSpoolBytes.name(), default_value_t = 20 * 1024 * 1024 * 1024)]
         max_local_spool_bytes: u64,
         /// Allow legacy filesystem-path POST /handoff (defaults to true only on loopback binds).
-        #[arg(long, env = "FORGE_ARTIFACT_ALLOW_PATH_HANDOFF")]
+        #[arg(long, env = EnvKey::ForgeArtifactAllowPathHandoff.name())]
         allow_path_handoff: Option<bool>,
         /// Maximum bytes retained in the local completed-artifact LRU cache (0 disables caching).
         #[arg(
             long,
-            env = "FORGE_ARTIFACT_LOCAL_CACHE_MAX_BYTES",
+            env = EnvKey::ForgeArtifactLocalCacheMaxBytes.name(),
             default_value_t = DEFAULT_LOCAL_CACHE_MAX_BYTES
         )]
         local_cache_max_bytes: u64,
         /// TTL in seconds for entries in the local completed-artifact LRU cache.
         #[arg(
             long,
-            env = "FORGE_ARTIFACT_LOCAL_CACHE_TTL_SECS",
+            env = EnvKey::ForgeArtifactLocalCacheTtlSecs.name(),
             default_value_t = DEFAULT_LOCAL_CACHE_TTL_SECS
         )]
         local_cache_ttl_secs: u64,
         /// Optional read-only LAN listener serving only `GET /v1/local/{*key}` and `GET /healthz`.
-        #[arg(long, env = "FORGE_ARTIFACT_PEER_BIND")]
+        #[arg(long, env = EnvKey::ForgeArtifactPeerBind.name())]
         peer_bind: Option<SocketAddr>,
         /// Optional peer runner daemon URL (e.g. `http://192.168.1.56:7892`) for LAN fallback.
-        #[arg(long, env = "FORGE_ARTIFACT_PEER_URL")]
+        #[arg(long, env = EnvKey::ForgeArtifactPeerUrl.name())]
         peer_url: Option<String>,
         /// Maximum concurrent in-flight HTTP chunks/parts per WAN upload (default 3).
         #[arg(
             long,
-            env = "FORGE_ARTIFACT_MAX_IN_FLIGHT_CHUNKS",
+            env = EnvKey::ForgeArtifactMaxInFlightChunks.name(),
             default_value_t = DEFAULT_MAX_IN_FLIGHT_CHUNKS,
             value_parser = parse_nonzero_usize
         )]
@@ -89,7 +90,7 @@ enum Command {
         /// Steady-state WAN chunk size in bytes for chunked relay uploads (default 8388608 = 8 MiB).
         #[arg(
             long,
-            env = "FORGE_ARTIFACT_CHUNK_SIZE_BYTES",
+            env = EnvKey::ForgeArtifactChunkSizeBytes.name(),
             default_value_t = DEFAULT_UPLOAD_CHUNK_SIZE,
             value_parser = parse_nonzero_usize
         )]
@@ -98,7 +99,7 @@ enum Command {
         /// upload before falling back to chunked relay (default 8388608 = 8 MiB; 0 disables).
         #[arg(
             long,
-            env = "FORGE_ARTIFACT_DIRECT_R2_MIN_BYTES",
+            env = EnvKey::ForgeArtifactDirectR2MinBytes.name(),
             default_value_t = DEFAULT_DIRECT_R2_MIN_BYTES
         )]
         direct_r2_min_bytes: u64,
@@ -115,15 +116,15 @@ enum Command {
         /// Upload the single `--path` file as-is without tar wrapping.
         #[arg(long)]
         raw_file: bool,
-        #[arg(long, env = "FORGE_ARTIFACT_UPLOADER_URL")]
+        #[arg(long, env = EnvKey::ForgeArtifactUploaderUrl.name())]
         daemon_url: Option<String>,
         #[arg(
             long,
-            env = "FORGE_ARTIFACT_CACHE_URL",
+            env = EnvKey::ForgeArtifactCacheUrl.name(),
             default_value = "https://artifacts.forge-ci.com"
         )]
         cache_url: String,
-        #[arg(long, env = "FORGE_ARTIFACT_UPLOAD_TOKEN")]
+        #[arg(long, env = EnvKey::ForgeArtifactUploadToken.name())]
         token: Option<String>,
         #[arg(long)]
         ttl_secs: Option<u64>,
@@ -140,14 +141,14 @@ enum Command {
         #[arg(
             long,
             value_enum,
-            env = "FORGE_ARTIFACT_COMPRESS",
+            env = EnvKey::ForgeArtifactCompress.name(),
             default_value_t = CompressionMode::None
         )]
         compress: CompressionMode,
         /// Zstandard compression level (`1..=19`, default `3`) when `--compress` selects zstd.
         #[arg(
             long,
-            env = "FORGE_ARTIFACT_COMPRESS_LEVEL",
+            env = EnvKey::ForgeArtifactCompressLevel.name(),
             default_value_t = DEFAULT_ZSTD_LEVEL,
             value_parser = clap::value_parser!(i32).range(1..=19)
         )]
@@ -155,13 +156,13 @@ enum Command {
         /// Return as soon as the daemon has accepted the bytes, without waiting for the upload
         /// to be committed. Unsafe for CI handoffs: a later upload failure is not reported, so
         /// the job skips its fallback and consumers find no artifact.
-        #[arg(long, env = "FORGE_ARTIFACT_NO_WAIT_COMMIT")]
+        #[arg(long, env = EnvKey::ForgeArtifactNoWaitCommit.name())]
         no_wait_commit: bool,
         /// Maximum seconds to wait for a daemon handoff to be durably committed before failing
         /// (non-zero exit) so the caller takes its fallback path.
         #[arg(
             long,
-            env = "FORGE_ARTIFACT_COMMIT_TIMEOUT_SECS",
+            env = EnvKey::ForgeArtifactCommitTimeoutSecs.name(),
             default_value_t = DEFAULT_COMMIT_TIMEOUT_SECS
         )]
         commit_timeout_secs: u64,
@@ -175,15 +176,15 @@ enum Command {
         out: PathBuf,
         #[arg(long)]
         extract: bool,
-        #[arg(long, env = "FORGE_ARTIFACT_UPLOADER_URL")]
+        #[arg(long, env = EnvKey::ForgeArtifactUploaderUrl.name())]
         daemon_url: Option<String>,
         #[arg(
             long,
-            env = "FORGE_ARTIFACT_CACHE_URL",
+            env = EnvKey::ForgeArtifactCacheUrl.name(),
             default_value = "https://artifacts.forge-ci.com"
         )]
         cache_url: String,
-        #[arg(long, env = "FORGE_ARTIFACT_DOWNLOAD_TOKEN")]
+        #[arg(long, env = EnvKey::ForgeArtifactDownloadToken.name())]
         token: Option<String>,
         #[arg(long, default_value_t = 60)]
         wait_secs: u64,
@@ -194,11 +195,11 @@ enum Command {
     Sweep {
         #[arg(
             long,
-            env = "FORGE_ARTIFACT_CACHE_URL",
+            env = EnvKey::ForgeArtifactCacheUrl.name(),
             default_value = "https://artifacts.forge-ci.com"
         )]
         cache_url: String,
-        #[arg(long, env = "FORGE_ARTIFACT_ADMIN_TOKEN")]
+        #[arg(long, env = EnvKey::ForgeArtifactAdminToken.name())]
         token: Option<String>,
         #[arg(long)]
         dry_run: bool,
@@ -209,11 +210,11 @@ enum Command {
     PurgePrefix {
         #[arg(
             long,
-            env = "FORGE_ARTIFACT_CACHE_URL",
+            env = EnvKey::ForgeArtifactCacheUrl.name(),
             default_value = "https://artifacts.forge-ci.com"
         )]
         cache_url: String,
-        #[arg(long, env = "FORGE_ARTIFACT_UPLOAD_TOKEN")]
+        #[arg(long, env = EnvKey::ForgeArtifactUploadToken.name())]
         token: Option<String>,
         #[arg(long)]
         prefix: String,
@@ -232,11 +233,9 @@ fn parse_nonzero_usize(s: &str) -> Result<usize, String> {
 }
 
 fn resolve_daemon_url(cli_val: Option<String>) -> Option<String> {
-    cli_val.filter(|s| !s.trim().is_empty()).or_else(|| {
-        std::env::var("FORGE_ARTIFACT_DAEMON_URL")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-    })
+    cli_val
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| EnvKey::ForgeArtifactDaemonUrl.get_non_empty())
 }
 
 #[tokio::main]
@@ -413,11 +412,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             token,
             prefix,
         } => {
-            let effective_token = token.filter(|s| !s.trim().is_empty()).or_else(|| {
-                std::env::var("FORGE_ARTIFACT_ADMIN_TOKEN")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            });
+            let effective_token = token
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| EnvKey::ForgeArtifactAdminToken.get_non_empty());
             let client = ArtifactClient::new(cache_url, effective_token)?;
             let resp = client.purge_prefix(&prefix).await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);

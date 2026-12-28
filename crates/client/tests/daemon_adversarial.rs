@@ -3867,12 +3867,9 @@ async fn daemon_20_purge_prefix_client_and_cli_subcommand() {
                         StatusCode::OK,
                         axum::Json(serde_json::json!({
                             "prefix": prefix,
-                            "deleted_count": 3,
-                            "deleted_keys": [
-                                format!("{prefix}a.tar"),
-                                format!("{prefix}b.tar"),
-                                format!("{prefix}c.tar"),
-                            ]
+                            "deleted_r2_objects": 3,
+                            "deleted_entries": 3,
+                            "bytes_reclaimed": 12288,
                         })),
                     )
                 }
@@ -3895,8 +3892,10 @@ async fn daemon_20_purge_prefix_client_and_cli_subcommand() {
 
     let ok_client = ArtifactClient::new(&base_url, Some("purge-secret".into())).unwrap();
     let resp = ok_client.purge_prefix("/soldr/2000/").await.unwrap();
-    assert_eq!(resp["prefix"], "soldr/2000/");
-    assert_eq!(resp["deleted_count"], 3);
+    assert_eq!(resp.prefix, "soldr/2000/");
+    assert_eq!(resp.deleted_r2_objects, 3);
+    assert_eq!(resp.deleted_entries, 3);
+    assert_eq!(resp.bytes_reclaimed, 12288);
 
     // 2. Real CLI binary invocation: `forge-artifact purge-prefix --cache-url ... --token ... --prefix ...`
     let bin = env!("CARGO_BIN_EXE_forge-artifact");
@@ -3918,9 +3917,12 @@ async fn daemon_20_purge_prefix_client_and_cli_subcommand() {
         "forge-artifact purge-prefix failed: stderr={}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let stdout_json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(stdout_json["prefix"], "soldr/2026/run-99/");
-    assert_eq!(stdout_json["deleted_count"], 3);
+    let stdout_resp: forge_artifacts_core::DeletePrefixResponse =
+        serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stdout_resp.prefix, "soldr/2026/run-99/");
+    assert_eq!(stdout_resp.deleted_r2_objects, 3);
+    assert_eq!(stdout_resp.deleted_entries, 3);
+    assert_eq!(stdout_resp.bytes_reclaimed, 12288);
 
     let seen = seen_prefixes.lock().unwrap().clone();
     assert_eq!(

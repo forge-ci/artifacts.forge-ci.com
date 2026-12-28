@@ -19,7 +19,7 @@ See [`DESIGN.md`](DESIGN.md) for the complete architecture, API contract, and ad
 ## Development & Adversarial Verification
 
 ```bash
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --all-targets
+./lint                                     # soldr lint --check + zccache fp cache
+soldr lint --check                         # direct Rust fmt + clippy via soldr
+soldr cargo test --workspace --all-targets
 ```

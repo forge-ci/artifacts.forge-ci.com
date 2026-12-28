@@ -1782,6 +1782,34 @@ pub fn build_peer_router(state: DaemonState) -> Router {
         .with_state(state)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DaemonHealthzResponse {
+    pub status: String,
+    pub queued: usize,
+    pub uploading: usize,
+    pub completed: u64,
+    pub failed: u64,
+    pub local_spool_bytes: u64,
+    pub local_cache_entries: usize,
+    pub local_cache_bytes: u64,
+    pub local_cache_hits: u64,
+    pub peer_lan_hits: u64,
+    pub local_cache_misses: u64,
+    pub local_cache_bytes_served: u64,
+    pub peer_lan_bytes_served: u64,
+    pub direct_r2_uploads: u64,
+    pub relay_uploads: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DaemonErrorResponse {
+    pub error: String,
+}
+
+fn daemon_error_response(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, Json(DaemonErrorResponse { error: msg.into() })).into_response()
+}
+
 async fn handle_daemon_healthz(State(state): State<DaemonState>) -> impl IntoResponse {
     let (queued, uploading) = {
         let map = state.jobs.read().await;
@@ -1798,23 +1826,23 @@ async fn handle_daemon_healthz(State(state): State<DaemonState>) -> impl IntoRes
     let local_spool_bytes = state.active_spool_bytes.load(Ordering::Relaxed);
     let (local_cache_entries, local_cache_bytes) = state.local_cache_stats().await;
     let m = &state.metrics;
-    Json(serde_json::json!({
-        "status": "ok",
-        "queued": queued,
-        "uploading": uploading,
-        "completed": m.completed_jobs.load(Ordering::Relaxed),
-        "failed": m.failed_jobs.load(Ordering::Relaxed),
-        "local_spool_bytes": local_spool_bytes,
-        "local_cache_entries": local_cache_entries,
-        "local_cache_bytes": local_cache_bytes,
-        "local_cache_hits": m.local_cache_hits.load(Ordering::Relaxed),
-        "peer_lan_hits": m.peer_lan_hits.load(Ordering::Relaxed),
-        "local_cache_misses": m.local_cache_misses.load(Ordering::Relaxed),
-        "local_cache_bytes_served": m.local_cache_bytes_served.load(Ordering::Relaxed),
-        "peer_lan_bytes_served": m.peer_lan_bytes_served.load(Ordering::Relaxed),
-        "direct_r2_uploads": m.direct_r2_uploads.load(Ordering::Relaxed),
-        "relay_uploads": m.relay_uploads.load(Ordering::Relaxed),
-    }))
+    Json(DaemonHealthzResponse {
+        status: "ok".to_string(),
+        queued,
+        uploading,
+        completed: m.completed_jobs.load(Ordering::Relaxed),
+        failed: m.failed_jobs.load(Ordering::Relaxed),
+        local_spool_bytes,
+        local_cache_entries,
+        local_cache_bytes,
+        local_cache_hits: m.local_cache_hits.load(Ordering::Relaxed),
+        peer_lan_hits: m.peer_lan_hits.load(Ordering::Relaxed),
+        local_cache_misses: m.local_cache_misses.load(Ordering::Relaxed),
+        local_cache_bytes_served: m.local_cache_bytes_served.load(Ordering::Relaxed),
+        peer_lan_bytes_served: m.peer_lan_bytes_served.load(Ordering::Relaxed),
+        direct_r2_uploads: m.direct_r2_uploads.load(Ordering::Relaxed),
+        relay_uploads: m.relay_uploads.load(Ordering::Relaxed),
+    })
 }
 
 async fn handle_daemon_handoff(
@@ -1823,7 +1851,7 @@ async fn handle_daemon_handoff(
 ) -> Response {
     match state.accept_handoff(req).await {
         Ok(resp) => (StatusCode::ACCEPTED, Json(resp)).into_response(),
-        Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
+        Err((status, msg)) => daemon_error_response(status, msg),
     }
 }
 
@@ -1873,7 +1901,7 @@ async fn handle_daemon_stream_handoff(
     let priority = match parse_priority_header(&headers) {
         Ok(p) => p,
         Err((status, msg)) => {
-            return (status, Json(serde_json::json!({ "error": msg }))).into_response();
+            return daemon_error_response(status, msg);
         }
     };
     let declared_size = headers
@@ -1891,7 +1919,7 @@ async fn handle_daemon_stream_handoff(
     let ttl_secs = match parse_optional_u64_header(&headers, "x-artifact-ttl-secs") {
         Ok(v) => v,
         Err((status, msg)) => {
-            return (status, Json(serde_json::json!({ "error": msg }))).into_response();
+            return daemon_error_response(status, msg);
         }
     };
     let content_type = headers
@@ -1911,7 +1939,7 @@ async fn handle_daemon_stream_handoff(
         .await
     {
         Ok(resp) => (StatusCode::ACCEPTED, Json(resp)).into_response(),
-        Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
+        Err((status, msg)) => daemon_error_response(status, msg),
     }
 }
 
@@ -1937,11 +1965,7 @@ async fn serve_local_file_response(
         let parsed = match ByteRange::parse(range_str) {
             Ok(r) => r,
             Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({ "error": e.to_string() })),
-                )
-                    .into_response();
+                return daemon_error_response(StatusCode::BAD_REQUEST, e.to_string());
             }
         };
         if size_bytes == 0 || parsed.start >= size_bytes {
@@ -1963,11 +1987,10 @@ async fn serve_local_file_response(
             .min(size_bytes - 1);
         let len = end - parsed.start + 1;
         if let Err(e) = file.seek(SeekFrom::Start(parsed.start)).await {
-            return (
+            return daemon_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("seek failed: {e}") })),
-            )
-                .into_response();
+                format!("seek failed: {e}"),
+            );
         }
         resp_headers.insert(
             header::CONTENT_LENGTH,
@@ -2016,11 +2039,7 @@ async fn handle_daemon_local_get(
     let key = match validate_artifact_key(&raw_key) {
         Ok(k) => k,
         Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-                .into_response();
+            return daemon_error_response(StatusCode::BAD_REQUEST, e.to_string());
         }
     };
 
@@ -2116,11 +2135,7 @@ async fn handle_daemon_local_get(
         .metrics
         .local_cache_misses
         .fetch_add(1, Ordering::Relaxed);
-    (
-        StatusCode::NOT_FOUND,
-        Json(serde_json::json!({ "error": "artifact not in local cache" })),
-    )
-        .into_response()
+    daemon_error_response(StatusCode::NOT_FOUND, "artifact not in local cache")
 }
 
 async fn handle_daemon_status(
@@ -2130,11 +2145,7 @@ async fn handle_daemon_status(
     let map = state.jobs.read().await;
     match map.get(&job_id) {
         Some(rec) => Json(rec.clone()).into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "job not found" })),
-        )
-            .into_response(),
+        None => daemon_error_response(StatusCode::NOT_FOUND, "job not found"),
     }
 }
 

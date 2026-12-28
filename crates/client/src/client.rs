@@ -5,7 +5,9 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use forge_artifacts_core::{JanitorReport, LeaseResponse, SweepRequest, UploadCompleteResponse};
+use forge_artifacts_core::{
+    DeletePrefixResponse, JanitorReport, LeaseResponse, SweepRequest, UploadCompleteResponse,
+};
 use futures::StreamExt;
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -1505,7 +1507,7 @@ impl ArtifactClient {
     }
 
     /// Delete all artifacts matching `prefix` via `DELETE /v1/artifacts/prefix/{prefix}`.
-    pub async fn purge_prefix(&self, prefix: &str) -> Result<serde_json::Value, ClientError> {
+    pub async fn purge_prefix(&self, prefix: &str) -> Result<DeletePrefixResponse, ClientError> {
         let clean_prefix = prefix.trim().trim_start_matches('/');
         if clean_prefix.is_empty() {
             return Err(ClientError::InvalidPath(
@@ -1531,7 +1533,7 @@ impl ArtifactClient {
                 body,
             });
         }
-        resp.json::<serde_json::Value>()
+        resp.json::<DeletePrefixResponse>()
             .await
             .map_err(|e| ClientError::Http(e.to_string()))
     }

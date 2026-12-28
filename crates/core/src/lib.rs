@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod env;
 pub mod janitor;
 pub mod memory_store;
 pub mod oidc;
@@ -8,6 +9,7 @@ pub mod spool;
 pub mod telemetry;
 
 pub use auth::{AuthConfig, AuthPrincipal, Role, ScopedTokenConfig};
+pub use env::EnvKey;
 pub use janitor::{run_janitor_sweep, JanitorConfig, JanitorReport};
 pub use oidc::{
     mint_scoped_token, verify_scoped_token, JwkKey, JwksDocument, OidcConfig, OidcError,

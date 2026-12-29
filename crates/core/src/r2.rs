@@ -24,6 +24,12 @@ pub const MULTIPART_PART_SIZE: usize = 8 * 1024 * 1024;
 /// Safety cap on S3 `ListMultipartUploads` pagination pages per sweep.
 const MAX_LIST_MULTIPART_PAGES: usize = 100;
 
+/// Default per-read socket stall timeout for S3/R2 HTTP operations.
+pub const DEFAULT_R2_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default TCP keepalive probe interval for S3/R2 HTTP sockets.
+pub const DEFAULT_R2_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+
 /// AWS SigV4 unreserved characters: A-Z a-z 0-9 - _ . ~
 const AWS_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -150,6 +156,10 @@ pub struct R2ObjectStore {
 
 impl R2ObjectStore {
     pub fn new(cfg: R2Config) -> Result<Self, StoreError> {
+        Self::with_read_timeout(cfg, DEFAULT_R2_READ_TIMEOUT)
+    }
+
+    pub fn with_read_timeout(cfg: R2Config, read_timeout: Duration) -> Result<Self, StoreError> {
         let endpoint = cfg.endpoint.trim_end_matches('/').to_string();
         let host = endpoint
             .strip_prefix("https://")
@@ -164,6 +174,8 @@ impl R2ObjectStore {
         }
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(15))
+            .read_timeout(read_timeout)
+            .tcp_keepalive(DEFAULT_R2_TCP_KEEPALIVE)
             .timeout(Duration::from_secs(600))
             .build()
             .map_err(|e| StoreError::Http(e.to_string()))?;

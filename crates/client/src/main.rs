@@ -76,9 +76,14 @@ enum Command {
         /// Optional read-only LAN listener serving only `GET /v1/local/{*key}` and `GET /healthz`.
         #[arg(long, env = EnvKey::ForgeArtifactPeerBind.name())]
         peer_bind: Option<SocketAddr>,
-        /// Optional peer runner daemon URL (e.g. `http://192.168.1.56:7892`) for LAN fallback.
-        #[arg(long, env = EnvKey::ForgeArtifactPeerUrl.name())]
-        peer_url: Option<String>,
+        /// Optional peer runner daemon URL(s) (e.g. `--peer-url http://192.168.1.56:7892`) for LAN fallback.
+        /// May be repeated multiple times or passed as a comma-separated list.
+        #[arg(
+            long = "peer-url",
+            env = EnvKey::ForgeArtifactPeerUrl.name(),
+            value_delimiter = ','
+        )]
+        peer_urls: Vec<String>,
         /// Maximum concurrent in-flight HTTP chunks/parts per WAN upload (default 3).
         #[arg(
             long,
@@ -260,7 +265,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             local_cache_max_bytes,
             local_cache_ttl_secs,
             peer_bind,
-            peer_url,
+            peer_urls,
             max_in_flight_chunks,
             chunk_size_bytes,
             direct_r2_min_bytes,
@@ -276,7 +281,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             cfg.allow_path_handoff = allow_path_handoff.unwrap_or_else(|| bind.ip().is_loopback());
             cfg.local_cache_max_bytes = local_cache_max_bytes;
             cfg.local_cache_ttl = Duration::from_secs(local_cache_ttl_secs);
-            cfg.peer_url = peer_url.filter(|s| !s.trim().is_empty());
+            cfg.peer_urls = peer_urls
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
             cfg.max_in_flight_chunks = max_in_flight_chunks;
             cfg.upload_chunk_size = chunk_size_bytes;
             cfg.direct_r2_min_bytes = direct_r2_min_bytes;
@@ -291,7 +300,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 max_in_flight_chunks = state.config.max_in_flight_chunks,
                 chunk_size_bytes = state.config.upload_chunk_size,
                 direct_r2_min_bytes = state.config.direct_r2_min_bytes,
-                peer_url = state.config.peer_url.as_deref().unwrap_or(""),
+                peer_urls = ?state.config.peer_urls,
                 "forge-artifact daemon listening"
             );
 
@@ -575,6 +584,71 @@ mod tests {
         assert!(
             Cli::try_parse_from(["forge-artifact", "daemon", "--chunk-size-bytes", "0",]).is_err()
         );
+    }
+
+    #[test]
+    fn daemon_cli_peer_url_accepts_single_repeated_and_csv() {
+        let none_cli = Cli::try_parse_from(["forge-artifact", "daemon"]).unwrap();
+        match none_cli.cmd {
+            Command::Daemon { peer_urls, .. } => assert!(peer_urls.is_empty()),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let single_cli = Cli::try_parse_from([
+            "forge-artifact",
+            "daemon",
+            "--peer-url",
+            "http://192.168.1.56:7892",
+        ])
+        .unwrap();
+        match single_cli.cmd {
+            Command::Daemon { peer_urls, .. } => {
+                assert_eq!(peer_urls, vec!["http://192.168.1.56:7892"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let multi_cli = Cli::try_parse_from([
+            "forge-artifact",
+            "daemon",
+            "--peer-url",
+            "http://192.168.1.56:7892",
+            "--peer-url",
+            "http://192.168.1.57:7892",
+            "--peer-url",
+            "http://192.168.1.58:7892",
+        ])
+        .unwrap();
+        match multi_cli.cmd {
+            Command::Daemon { peer_urls, .. } => {
+                assert_eq!(
+                    peer_urls,
+                    vec![
+                        "http://192.168.1.56:7892",
+                        "http://192.168.1.57:7892",
+                        "http://192.168.1.58:7892",
+                    ]
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let csv_cli = Cli::try_parse_from([
+            "forge-artifact",
+            "daemon",
+            "--peer-url",
+            "http://192.168.1.56:7892,http://192.168.1.57:7892",
+        ])
+        .unwrap();
+        match csv_cli.cmd {
+            Command::Daemon { peer_urls, .. } => {
+                assert_eq!(
+                    peer_urls,
+                    vec!["http://192.168.1.56:7892", "http://192.168.1.57:7892"]
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 
     #[test]

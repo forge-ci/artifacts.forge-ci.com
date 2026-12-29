@@ -1,12 +1,13 @@
 use std::fmt;
 use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use forge_artifacts_core::{
-    DeletePrefixResponse, JanitorReport, LeaseResponse, SweepRequest, UploadCompleteResponse,
+    DeletePrefixResponse, JanitorReport, LeaseResponse, NormalizedPath, SweepRequest,
+    UploadCompleteResponse,
 };
 use futures::StreamExt;
 use reqwest::{Client, StatusCode};
@@ -149,7 +150,7 @@ pub struct FetchResult {
     pub mode: String,
     pub size_bytes: u64,
     pub sha256: String,
-    pub output_path: PathBuf,
+    pub output_path: NormalizedPath,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,15 +160,19 @@ pub enum HandoffOutcome {
     DirectUpload(UploadOutcome),
 }
 
-struct TempFileGuard(Option<PathBuf>);
+struct TempFileGuard(Option<NormalizedPath>);
 
 impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
+    fn new(path: NormalizedPath) -> Self {
         Self(Some(path))
     }
 
     fn path(&self) -> &Path {
         self.0.as_deref().expect("temp file path present")
+    }
+
+    fn normalized_path(&self) -> NormalizedPath {
+        self.0.clone().expect("temp file path present")
     }
 
     fn disarm(&mut self) {
@@ -183,7 +188,7 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn make_fetch_part_path(dest_path: &Path) -> PathBuf {
+fn make_fetch_part_path(dest_path: &Path) -> NormalizedPath {
     let parent = dest_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -192,13 +197,13 @@ fn make_fetch_part_path(dest_path: &Path) -> PathBuf {
         .file_name()
         .map(|n| n.to_string_lossy())
         .unwrap_or_else(|| std::borrow::Cow::Borrowed("artifact"));
-    parent.join(format!(".{file_name}.forge-part-{}", Uuid::new_v4()))
+    NormalizedPath::new(parent).join(format!(".{file_name}.forge-part-{}", Uuid::new_v4()))
 }
 
-struct StagingDirGuard(Option<PathBuf>);
+struct StagingDirGuard(Option<NormalizedPath>);
 
 impl StagingDirGuard {
-    fn new(path: PathBuf) -> Self {
+    fn new(path: NormalizedPath) -> Self {
         Self(Some(path))
     }
 
@@ -618,12 +623,12 @@ impl ArtifactClient {
     /// `fetch --extract` clients. Use [`Self::handoff_paths_streaming_with_compression`] to enable
     /// streaming `zstd` (`CompressionMode::Auto` or `CompressionMode::Zstd`).
     #[allow(clippy::too_many_arguments)]
-    pub async fn handoff_paths_streaming(
+    pub async fn handoff_paths_streaming<P: AsRef<Path>>(
         &self,
         daemon_url: Option<&str>,
         key: &str,
         base_dir: Option<&Path>,
-        paths: &[PathBuf],
+        paths: &[P],
         ttl_secs: Option<u64>,
         fallback_direct: bool,
         priority: UploadPriority,
@@ -649,12 +654,12 @@ impl ArtifactClient {
     /// are inspected first and `zstd` is bypassed if every regular file is already compressed (by
     /// extension or compressed magic bytes).
     #[allow(clippy::too_many_arguments)]
-    pub async fn handoff_paths_streaming_with_compression(
+    pub async fn handoff_paths_streaming_with_compression<P: AsRef<Path>>(
         &self,
         daemon_url: Option<&str>,
         key: &str,
         base_dir: Option<&Path>,
-        paths: &[PathBuf],
+        paths: &[P],
         ttl_secs: Option<u64>,
         fallback_direct: bool,
         priority: UploadPriority,
@@ -774,9 +779,9 @@ impl ArtifactClient {
         // Fallback (or no daemon configured): pack to temporary archive and upload directly.
         let ext = if use_zstd { "tar.zst" } else { "tar" };
         let tmp_tar = TempFileGuard::new(
-            std::env::temp_dir().join(format!("forge-artifact-{}.{ext}", Uuid::new_v4())),
+            NormalizedPath::temp_dir().join(format!("forge-artifact-{}.{ext}", Uuid::new_v4())),
         );
-        let tar_path = tmp_tar.path().to_path_buf();
+        let tar_path = tmp_tar.normalized_path();
         tokio::task::spawn_blocking(move || -> Result<(), ClientError> {
             let out_file = std::fs::File::create(&tar_path)?;
             write_resolved_paths_to_stream(&resolved, out_file, use_zstd, level)?;
@@ -1018,7 +1023,7 @@ impl ArtifactClient {
                     mode: "local_lan".to_string(),
                     size_bytes: written,
                     sha256: actual_sha,
-                    output_path: dest_path.to_path_buf(),
+                    output_path: NormalizedPath::new(dest_path),
                 });
             }
         }
@@ -1077,7 +1082,7 @@ impl ArtifactClient {
             mode,
             size_bytes: total_written,
             sha256: actual_sha,
-            output_path: dest_path.to_path_buf(),
+            output_path: NormalizedPath::new(dest_path),
         })
     }
 
@@ -1110,7 +1115,7 @@ impl ArtifactClient {
                     mode: "local_lan".to_string(),
                     size_bytes: written,
                     sha256: actual_sha,
-                    output_path: dest_dir.to_path_buf(),
+                    output_path: NormalizedPath::new(dest_dir),
                 });
             }
         }
@@ -1135,7 +1140,7 @@ impl ArtifactClient {
                     mode: "r2_direct".to_string(),
                     size_bytes: written,
                     sha256: actual_sha,
-                    output_path: dest_dir.to_path_buf(),
+                    output_path: NormalizedPath::new(dest_dir),
                 })
             }
             LeaseResponse::StreamLease {
@@ -1200,7 +1205,7 @@ impl ArtifactClient {
                             mode: "stream_lease".to_string(),
                             size_bytes: written,
                             sha256: actual_sha,
-                            output_path: dest_dir.to_path_buf(),
+                            output_path: NormalizedPath::new(dest_dir),
                         });
                     }
                 }
@@ -1237,7 +1242,7 @@ impl ArtifactClient {
                             mode: "stream_lease".to_string(),
                             size_bytes,
                             sha256: actual_sha,
-                            output_path: dest_dir.to_path_buf(),
+                            output_path: NormalizedPath::new(dest_dir),
                         })
                     }
                     StreamExtractOutcome::NetworkDrop(err_msg) => {
@@ -1303,7 +1308,8 @@ impl ArtifactClient {
         max_retries: usize,
     ) -> Result<FetchResult, ClientError> {
         let tmp_tar = TempFileGuard::new(
-            std::env::temp_dir().join(format!("forge-artifact-resume-{}.tar", Uuid::new_v4())),
+            NormalizedPath::temp_dir()
+                .join(format!("forge-artifact-resume-{}.tar", Uuid::new_v4())),
         );
         let (written, actual_sha) = self
             .download_stream_with_resume(full_url, tmp_tar.path(), max_retries)
@@ -1320,8 +1326,8 @@ impl ArtifactClient {
                 });
             }
         }
-        let tar_path = tmp_tar.path().to_path_buf();
-        let dest = dest_dir.to_path_buf();
+        let tar_path = tmp_tar.normalized_path();
+        let dest = NormalizedPath::new(dest_dir);
         tokio::task::spawn_blocking(move || extract_tar_atomic(&tar_path, &dest))
             .await
             .map_err(|e| {
@@ -1334,7 +1340,7 @@ impl ArtifactClient {
             mode: "stream_lease".to_string(),
             size_bytes: written,
             sha256: actual_sha,
-            output_path: dest_dir.to_path_buf(),
+            output_path: NormalizedPath::new(dest_dir),
         })
     }
 
@@ -1573,7 +1579,7 @@ async fn stream_response_into_staging(
     staging_dir: &Path,
 ) -> Result<StreamExtractOutcome, ClientError> {
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(16);
-    let staging_owned = staging_dir.to_path_buf();
+    let staging_owned = NormalizedPath::new(staging_dir);
     let unpack_handle = tokio::task::spawn_blocking(move || -> Result<(), ClientError> {
         let mut reader = ChannelPipeReader::new(rx);
         unpack_tar_strict(&mut reader, &staging_owned)?;
@@ -1644,41 +1650,44 @@ async fn compute_file_sha256(path: &Path) -> Result<(u64, String), std::io::Erro
     Ok((total, hex::encode(hasher.finalize())))
 }
 
-fn resolve_tar_inputs(
+fn resolve_tar_inputs<P: AsRef<Path>>(
     base_dir: Option<&Path>,
-    inputs: &[PathBuf],
-) -> Result<Vec<(PathBuf, PathBuf, bool)>, ClientError> {
+    inputs: &[P],
+) -> Result<Vec<(NormalizedPath, NormalizedPath, bool)>, ClientError> {
+    let base_norm = base_dir.map(NormalizedPath::new);
     let mut resolved = Vec::with_capacity(inputs.len());
-    for input in inputs {
+    for raw_input in inputs {
+        let input = NormalizedPath::new(raw_input.as_ref());
         let abs = if input.is_absolute() {
-            input.clone()
-        } else if let Some(base) = base_dir {
-            let joined = base.join(input);
+            input
+        } else if let Some(base) = base_norm.as_ref() {
+            let joined = base.join(&input);
             if input.exists() && (input.strip_prefix(base).is_ok() || !joined.exists()) {
-                input.clone()
+                input
             } else {
                 joined
             }
         } else {
-            input.clone()
+            input
         };
-        let rel: PathBuf = if let Some(base) = base_dir {
-            abs.strip_prefix(base)
+        let rel: NormalizedPath = if let Some(base) = base_dir {
+            abs.as_path()
+                .strip_prefix(base)
                 .ok()
                 .filter(|p| !p.as_os_str().is_empty())
-                .map(Path::to_path_buf)
+                .map(NormalizedPath::new)
                 .or_else(|| {
-                    let canon_abs = std::fs::canonicalize(&abs).ok()?;
-                    let canon_base = std::fs::canonicalize(base).ok()?;
+                    let canon_abs = NormalizedPath::canonicalize(&abs).ok()?;
+                    let canon_base = NormalizedPath::canonicalize(base).ok()?;
                     canon_abs
                         .strip_prefix(&canon_base)
                         .ok()
                         .filter(|p| !p.as_os_str().is_empty())
-                        .map(Path::to_path_buf)
+                        .map(NormalizedPath::new)
                 })
-                .unwrap_or_else(|| PathBuf::from(abs.file_name().unwrap_or_default()))
+                .unwrap_or_else(|| NormalizedPath::new(abs.file_name().unwrap_or_default()))
         } else {
-            PathBuf::from(abs.file_name().unwrap_or_default())
+            NormalizedPath::new(abs.file_name().unwrap_or_default())
         };
         if abs.is_dir() {
             resolved.push((abs, rel, true));
@@ -1747,14 +1756,15 @@ fn is_file_already_compressed(path: &Path) -> bool {
 }
 
 fn dir_has_uncompressed_file(root: &Path) -> std::io::Result<bool> {
-    let mut stack = vec![root.to_path_buf()];
+    let mut stack = vec![NormalizedPath::new(root)];
     while let Some(dir) = stack.pop() {
         for entry_res in std::fs::read_dir(&dir)? {
             let entry = entry_res?;
             let ft = entry.file_type()?;
+            let entry_path = NormalizedPath::from_dir_entry(&entry);
             if ft.is_dir() {
-                stack.push(entry.path());
-            } else if ft.is_file() && !is_file_already_compressed(&entry.path()) {
+                stack.push(entry_path);
+            } else if ft.is_file() && !is_file_already_compressed(&entry_path) {
                 return Ok(true);
             }
         }
@@ -1763,7 +1773,7 @@ fn dir_has_uncompressed_file(root: &Path) -> std::io::Result<bool> {
 }
 
 fn should_compress_tar_entries(
-    entries: &[(PathBuf, PathBuf, bool)],
+    entries: &[(NormalizedPath, NormalizedPath, bool)],
     mode: CompressionMode,
 ) -> bool {
     match mode {
@@ -1787,9 +1797,9 @@ fn should_compress_tar_entries(
 }
 
 /// Determine whether a set of tar input paths would be zstd-compressed under `mode`.
-pub fn should_compress_paths(
+pub fn should_compress_paths<P: AsRef<Path>>(
     base_dir: Option<&Path>,
-    inputs: &[PathBuf],
+    inputs: &[P],
     mode: CompressionMode,
 ) -> Result<bool, ClientError> {
     let resolved = resolve_tar_inputs(base_dir, inputs)?;
@@ -1797,7 +1807,7 @@ pub fn should_compress_paths(
 }
 
 fn write_resolved_paths_to_tar<W: Write>(
-    entries: &[(PathBuf, PathBuf, bool)],
+    entries: &[(NormalizedPath, NormalizedPath, bool)],
     writer: W,
 ) -> Result<W, ClientError> {
     let mut builder = tar::Builder::new(writer);
@@ -1814,7 +1824,7 @@ fn write_resolved_paths_to_tar<W: Write>(
 }
 
 fn write_resolved_paths_to_stream<W: Write>(
-    entries: &[(PathBuf, PathBuf, bool)],
+    entries: &[(NormalizedPath, NormalizedPath, bool)],
     writer: W,
     compress_zstd: bool,
     zstd_level: i32,
@@ -1835,9 +1845,9 @@ fn write_resolved_paths_to_stream<W: Write>(
 
 /// Bundle one or more files/directories into an uncompressed tar archive (preserving executable bits).
 /// Avoids wasting CPU re-compressing already-zstd-compressed `.tar.zst` archives.
-pub fn pack_paths_to_tar(
+pub fn pack_paths_to_tar<P: AsRef<Path>>(
     base_dir: Option<&Path>,
-    inputs: &[PathBuf],
+    inputs: &[P],
     out_tar: &Path,
 ) -> Result<(), ClientError> {
     pack_paths_to_tar_with_compression(
@@ -1852,9 +1862,9 @@ pub fn pack_paths_to_tar(
 
 /// Bundle one or more files/directories into a `.tar` or streaming zstd-compressed `.tar.zst`
 /// archive (preserving executable bits). Returns `true` if zstd compression was applied.
-pub fn pack_paths_to_tar_with_compression(
+pub fn pack_paths_to_tar_with_compression<P: AsRef<Path>>(
     base_dir: Option<&Path>,
-    inputs: &[PathBuf],
+    inputs: &[P],
     out_tar: &Path,
     compression: CompressionMode,
     compress_level: i32,
@@ -1872,7 +1882,8 @@ fn create_sibling_staging_dir(dest_dir: &Path) -> Result<StagingDirGuard, Client
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
-    let staging = parent.join(format!(".forge-artifact-staging-{}", Uuid::new_v4()));
+    let staging =
+        NormalizedPath::new(parent).join(format!(".forge-artifact-staging-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&staging)?;
     Ok(StagingDirGuard::new(staging))
 }
@@ -1891,7 +1902,8 @@ fn promote_staging_dir(staging_dir: &Path, dest_dir: &Path) -> Result<(), Client
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let backup = parent.join(format!(".forge-artifact-backup-{}", Uuid::new_v4()));
+        let backup =
+            NormalizedPath::new(parent).join(format!(".forge-artifact-backup-{}", Uuid::new_v4()));
         std::fs::rename(dest_dir, &backup)?;
         match std::fs::rename(staging_dir, dest_dir) {
             Ok(()) => {
@@ -1907,9 +1919,10 @@ fn promote_staging_dir(staging_dir: &Path, dest_dir: &Path) -> Result<(), Client
 
     // Fallback (e.g. `dest_dir == "."`): move top-level entries from staging into `dest_dir`.
     std::fs::create_dir_all(dest_dir)?;
+    let dest_norm = NormalizedPath::new(dest_dir);
     for entry in std::fs::read_dir(staging_dir)? {
         let entry = entry?;
-        let target = dest_dir.join(entry.file_name());
+        let target = dest_norm.join(entry.file_name());
         if target.exists() {
             if target.is_dir() {
                 std::fs::remove_dir_all(&target)?;
@@ -1917,23 +1930,23 @@ fn promote_staging_dir(staging_dir: &Path, dest_dir: &Path) -> Result<(), Client
                 std::fs::remove_file(&target)?;
             }
         }
-        std::fs::rename(entry.path(), &target)?;
+        std::fs::rename(NormalizedPath::from_dir_entry(&entry), &target)?;
     }
     let _ = std::fs::remove_dir_all(staging_dir);
     Ok(())
 }
 
-fn sanitize_tar_rel_path(raw: &Path) -> Result<PathBuf, ClientError> {
+fn sanitize_tar_rel_path(raw: &Path) -> Result<NormalizedPath, ClientError> {
     if raw.is_absolute() {
         return Err(ClientError::InvalidPath(format!(
             "tar archive contains absolute path: {}",
             raw.display()
         )));
     }
-    let mut clean = PathBuf::new();
+    let mut comps = Vec::new();
     for comp in raw.components() {
         match comp {
-            Component::Normal(seg) => clean.push(seg),
+            Component::Normal(_) => comps.push(comp),
             Component::CurDir => {}
             Component::ParentDir => {
                 return Err(ClientError::InvalidPath(format!(
@@ -1949,7 +1962,7 @@ fn sanitize_tar_rel_path(raw: &Path) -> Result<PathBuf, ClientError> {
             }
         }
     }
-    Ok(clean)
+    Ok(NormalizedPath::from_components(comps))
 }
 
 fn validate_symlink_within_root(entry_rel: &Path, link_target: &Path) -> Result<(), ClientError> {
@@ -1995,11 +2008,11 @@ fn validate_symlink_within_root(entry_rel: &Path, link_target: &Path) -> Result<
 }
 
 fn ensure_no_symlink_ancestors(root: &Path, rel: &Path) -> Result<(), ClientError> {
-    let mut cur = root.to_path_buf();
+    let mut cur = NormalizedPath::new(root);
     if let Some(parent) = rel.parent() {
         for comp in parent.components() {
             if let Component::Normal(seg) = comp {
-                cur.push(seg);
+                cur = cur.join(seg);
                 if let Ok(meta) = std::fs::symlink_metadata(&cur) {
                     if meta.file_type().is_symlink() {
                         return Err(ClientError::InvalidPath(format!(
@@ -2084,12 +2097,13 @@ pub fn unpack_tar_strict<R: Read>(mut reader: R, dest_dir: &Path) -> Result<(), 
 }
 
 fn unpack_tar_entries<R: Read>(reader: R, dest_dir: &Path) -> Result<(), ClientError> {
+    let dest_norm = NormalizedPath::new(dest_dir);
     let mut archive = tar::Archive::new(reader);
     for entry_res in archive.entries()? {
         let mut entry = entry_res?;
         let entry_type = entry.header().entry_type();
         let mode = entry.header().mode().ok();
-        let raw_path = entry.path()?.into_owned();
+        let raw_path = NormalizedPath::from(entry.path()?);
         let rel = sanitize_tar_rel_path(&raw_path)?;
 
         if rel.as_os_str().is_empty() {
@@ -2102,7 +2116,7 @@ fn unpack_tar_entries<R: Read>(reader: R, dest_dir: &Path) -> Result<(), ClientE
         }
 
         ensure_no_symlink_ancestors(dest_dir, &rel)?;
-        let target = dest_dir.join(&rel);
+        let target = dest_norm.join(&rel);
 
         if entry_type.is_dir() {
             std::fs::create_dir_all(&target)?;
@@ -2135,15 +2149,12 @@ fn unpack_tar_entries<R: Read>(reader: R, dest_dir: &Path) -> Result<(), ClientE
                 std::fs::set_permissions(&target, perm)?;
             }
         } else if entry_type.is_symlink() {
-            let link_target = entry
-                .link_name()?
-                .ok_or_else(|| {
-                    ClientError::InvalidPath(format!(
-                        "tar symlink '{}' missing link target",
-                        rel.display()
-                    ))
-                })?
-                .into_owned();
+            let link_target = NormalizedPath::from(entry.link_name()?.ok_or_else(|| {
+                ClientError::InvalidPath(format!(
+                    "tar symlink '{}' missing link target",
+                    rel.display()
+                ))
+            })?);
             validate_symlink_within_root(&rel, &link_target)?;
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -2159,15 +2170,12 @@ fn unpack_tar_entries<R: Read>(reader: R, dest_dir: &Path) -> Result<(), ClientE
                 ));
             }
         } else if entry_type.is_hard_link() {
-            let link_target = entry
-                .link_name()?
-                .ok_or_else(|| {
-                    ClientError::InvalidPath(format!(
-                        "tar hard link '{}' missing link target",
-                        rel.display()
-                    ))
-                })?
-                .into_owned();
+            let link_target = NormalizedPath::from(entry.link_name()?.ok_or_else(|| {
+                ClientError::InvalidPath(format!(
+                    "tar hard link '{}' missing link target",
+                    rel.display()
+                ))
+            })?);
             let clean_link = sanitize_tar_rel_path(&link_target)?;
             if clean_link.as_os_str().is_empty() {
                 return Err(ClientError::InvalidPath(format!(
@@ -2176,7 +2184,7 @@ fn unpack_tar_entries<R: Read>(reader: R, dest_dir: &Path) -> Result<(), ClientE
                 )));
             }
             ensure_no_symlink_ancestors(dest_dir, &clean_link)?;
-            let src = dest_dir.join(&clean_link);
+            let src = dest_norm.join(&clean_link);
             if let Ok(meta) = std::fs::symlink_metadata(&src) {
                 if meta.file_type().is_symlink() {
                     return Err(ClientError::InvalidPath(format!(
@@ -2239,7 +2247,7 @@ mod tests {
         names
     }
 
-    struct CwdGuard(PathBuf);
+    struct CwdGuard(NormalizedPath);
 
     impl Drop for CwdGuard {
         fn drop(&mut self) {
@@ -2250,43 +2258,47 @@ mod tests {
     #[test]
     fn pack_paths_to_tar_handles_base_dir_prefixed_and_relative_inputs_identically() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let dist = tmp.path().join("dist");
+        let tmp_root = NormalizedPath::new(tmp.path());
+        let dist = tmp_root.join("dist");
         std::fs::create_dir_all(dist.join("package")).unwrap();
         std::fs::write(dist.join("package/soldr"), b"binary-bytes").unwrap();
         std::fs::write(dist.join("tests.tar.zst"), b"archive-bytes").unwrap();
 
-        let prev = std::env::current_dir().unwrap();
+        let prev = NormalizedPath::current_dir().unwrap();
         let _guard = CwdGuard(prev);
         std::env::set_current_dir(tmp.path()).unwrap();
 
         // 1. --base-dir dist --path dist/package --path dist/tests.tar.zst
-        let tar_prefixed = tmp.path().join("prefixed.tar");
+        let tar_prefixed = tmp_root.join("prefixed.tar");
         pack_paths_to_tar(
             Some(Path::new("dist")),
             &[
-                PathBuf::from("dist/package"),
-                PathBuf::from("dist/tests.tar.zst"),
+                NormalizedPath::from("dist/package"),
+                NormalizedPath::from("dist/tests.tar.zst"),
             ],
             &tar_prefixed,
         )
         .unwrap();
 
         // 2. --base-dir dist --path package --path tests.tar.zst
-        let tar_relative = tmp.path().join("relative.tar");
+        let tar_relative = tmp_root.join("relative.tar");
         pack_paths_to_tar(
             Some(Path::new("dist")),
-            &[PathBuf::from("package"), PathBuf::from("tests.tar.zst")],
+            &[
+                NormalizedPath::from("package"),
+                NormalizedPath::from("tests.tar.zst"),
+            ],
             &tar_relative,
         )
         .unwrap();
 
         // 3. --base-dir ./dist --path dist/package --path dist/tests.tar.zst (canonicalized strip_prefix)
-        let tar_dotslash = tmp.path().join("dotslash.tar");
+        let tar_dotslash = tmp_root.join("dotslash.tar");
         pack_paths_to_tar(
             Some(Path::new("./dist")),
             &[
-                PathBuf::from("dist/package"),
-                PathBuf::from("dist/tests.tar.zst"),
+                NormalizedPath::from("dist/package"),
+                NormalizedPath::from("dist/tests.tar.zst"),
             ],
             &tar_dotslash,
         )
@@ -2336,17 +2348,18 @@ mod tests {
     #[test]
     fn unpack_tar_strict_rejects_traversal_absolute_and_escaping_symlinks() {
         let tmp = tempfile::TempDir::new().unwrap();
+        let tmp_root = NormalizedPath::new(tmp.path());
 
         // 1. `../escape.txt` rejected
         let evil_parent = build_raw_tar_with_header_path(b"../escape.txt", b"pwned");
-        let out1 = tmp.path().join("out1");
+        let out1 = tmp_root.join("out1");
         let err = unpack_tar_strict(&evil_parent[..], &out1).unwrap_err();
         assert!(matches!(err, ClientError::InvalidPath(_)), "got {err:?}");
-        assert!(!tmp.path().join("escape.txt").exists());
+        assert!(!tmp_root.join("escape.txt").exists());
 
         // 2. `/etc/evil` rejected
         let evil_abs = build_raw_tar_with_header_path(b"/etc/evil", b"pwned");
-        let out2 = tmp.path().join("out2");
+        let out2 = tmp_root.join("out2");
         let err = unpack_tar_strict(&evil_abs[..], &out2).unwrap_err();
         assert!(matches!(err, ClientError::InvalidPath(_)), "got {err:?}");
 
@@ -2363,7 +2376,7 @@ mod tests {
                 .unwrap();
             b.finish().unwrap();
         }
-        let out3 = tmp.path().join("out3");
+        let out3 = tmp_root.join("out3");
         std::fs::create_dir_all(&out3).unwrap();
         let err = unpack_tar_strict(&sym_tar[..], &out3).unwrap_err();
         assert!(matches!(err, ClientError::InvalidPath(_)), "got {err:?}");
@@ -2374,17 +2387,18 @@ mod tests {
     fn unpack_tar_strict_preserves_executable_bits_and_safe_symlinks() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::TempDir::new().unwrap();
-        let src = tmp.path().join("src");
+        let tmp_root = NormalizedPath::new(tmp.path());
+        let src = tmp_root.join("src");
         std::fs::create_dir_all(src.join("bin")).unwrap();
         let exe = src.join("bin/tool");
         std::fs::write(&exe, b"#!/bin/sh\necho hi\n").unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::os::unix::fs::symlink("tool", src.join("bin/tool-alias")).unwrap();
 
-        let tar_path = tmp.path().join("safe.tar");
+        let tar_path = tmp_root.join("safe.tar");
         pack_paths_to_tar(Some(&src), &[src.join("bin")], &tar_path).unwrap();
 
-        let out = tmp.path().join("extracted");
+        let out = tmp_root.join("extracted");
         extract_tar_atomic(&tar_path, &out).unwrap();
         let mode = std::fs::metadata(out.join("bin/tool"))
             .unwrap()
@@ -2392,8 +2406,8 @@ mod tests {
             .mode();
         assert_eq!(mode & 0o777, 0o755);
         assert_eq!(
-            std::fs::read_link(out.join("bin/tool-alias")).unwrap(),
-            PathBuf::from("tool")
+            NormalizedPath::read_link(out.join("bin/tool-alias")).unwrap(),
+            NormalizedPath::from("tool")
         );
     }
 
@@ -2418,7 +2432,7 @@ mod tests {
         assert!("gzip".parse::<CompressionMode>().is_err());
 
         let tmp = tempfile::TempDir::new().unwrap();
-        let dir = tmp.path();
+        let dir = NormalizedPath::new(tmp.path());
 
         // Already-compressed files by extension.
         let zst_file = dir.join("tests.tar.zst");
@@ -2454,13 +2468,13 @@ mod tests {
 
         // Mode::None always bypasses; Mode::Zstd always compresses.
         assert!(!should_compress_paths(
-            Some(dir),
+            Some(&dir),
             std::slice::from_ref(&raw_dir),
             CompressionMode::None
         )
         .unwrap());
         assert!(should_compress_paths(
-            Some(dir),
+            Some(&dir),
             std::slice::from_ref(&zst_file),
             CompressionMode::Zstd
         )
@@ -2468,28 +2482,29 @@ mod tests {
 
         // Mode::Auto bypasses when ALL regular files are already compressed (ext or magic).
         assert!(!should_compress_paths(
-            Some(dir),
+            Some(&dir),
             std::slice::from_ref(&zst_file),
             CompressionMode::Auto
         )
         .unwrap());
         assert!(
-            !should_compress_paths(Some(dir), &[zst_file, gz_file], CompressionMode::Auto).unwrap()
+            !should_compress_paths(Some(&dir), &[zst_file, gz_file], CompressionMode::Auto)
+                .unwrap()
         );
         assert!(
-            !should_compress_paths(Some(dir), &[compressed_dir], CompressionMode::Auto).unwrap()
+            !should_compress_paths(Some(&dir), &[compressed_dir], CompressionMode::Auto).unwrap()
         );
         assert!(!should_compress_paths(
-            Some(dir),
+            Some(&dir),
             &[zstd_magic_file, gzip_magic_file],
             CompressionMode::Auto
         )
         .unwrap());
-        assert!(!should_compress_paths(Some(dir), &[empty_dir], CompressionMode::Auto).unwrap());
+        assert!(!should_compress_paths(Some(&dir), &[empty_dir], CompressionMode::Auto).unwrap());
 
         // Mode::Auto enables streaming zstd when any regular file is uncompressed.
-        assert!(should_compress_paths(Some(dir), &[raw_dir], CompressionMode::Auto).unwrap());
-        assert!(should_compress_paths(Some(dir), &[mixed_dir], CompressionMode::Auto).unwrap());
+        assert!(should_compress_paths(Some(&dir), &[raw_dir], CompressionMode::Auto).unwrap());
+        assert!(should_compress_paths(Some(&dir), &[mixed_dir], CompressionMode::Auto).unwrap());
     }
 
     struct OneByteReader<R>(R);
@@ -2506,7 +2521,8 @@ mod tests {
     #[test]
     fn pack_and_unpack_zstd_transparent_magic_detection_and_security() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let src = tmp.path().join("src");
+        let tmp_root = NormalizedPath::new(tmp.path());
+        let src = tmp_root.join("src");
         std::fs::create_dir_all(src.join("bin")).unwrap();
         let payload: Vec<u8> = b"forge-ci-compressible-binary-segment-0123456789\n"
             .iter()
@@ -2523,7 +2539,7 @@ mod tests {
             std::os::unix::fs::symlink("tool", src.join("bin/tool-alias")).unwrap();
         }
 
-        let raw_tar = tmp.path().join("bundle.tar");
+        let raw_tar = tmp_root.join("bundle.tar");
         let used_raw = pack_paths_to_tar_with_compression(
             Some(&src),
             &[src.join("bin")],
@@ -2534,7 +2550,7 @@ mod tests {
         .unwrap();
         assert!(!used_raw);
 
-        let zst_tar = tmp.path().join("bundle.tar.zst");
+        let zst_tar = tmp_root.join("bundle.tar.zst");
         let used_zst = pack_paths_to_tar_with_compression(
             Some(&src),
             &[src.join("bin")],
@@ -2557,8 +2573,8 @@ mod tests {
         );
 
         // Extract BOTH raw tar and zstd tar via the same transparent `extract_tar_atomic`.
-        let out_raw = tmp.path().join("out-raw");
-        let out_zst = tmp.path().join("out-zst");
+        let out_raw = tmp_root.join("out-raw");
+        let out_zst = tmp_root.join("out-zst");
         extract_tar_atomic(&raw_tar, &out_raw).unwrap();
         extract_tar_atomic(&zst_tar, &out_zst).unwrap();
         assert_eq!(std::fs::read(out_raw.join("bin/tool")).unwrap(), payload);
@@ -2573,13 +2589,13 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o755);
             assert_eq!(
-                std::fs::read_link(out_zst.join("bin/tool-alias")).unwrap(),
-                PathBuf::from("tool")
+                NormalizedPath::read_link(out_zst.join("bin/tool-alias")).unwrap(),
+                NormalizedPath::from("tool")
             );
         }
 
         // Verify 1-byte-at-a-time fragmented reads still detect the 4-byte zstd magic cleanly.
-        let out_trickle = tmp.path().join("out-trickle");
+        let out_trickle = tmp_root.join("out-trickle");
         std::fs::create_dir_all(&out_trickle).unwrap();
         unpack_tar_strict(OneByteReader(&zst_bytes[..]), &out_trickle).unwrap();
         assert_eq!(
@@ -2591,30 +2607,30 @@ mod tests {
         let evil_tar = build_raw_tar_with_header_path(b"../escape.txt", b"pwned");
         let evil_zst = zstd::stream::encode_all(&evil_tar[..], DEFAULT_ZSTD_LEVEL).unwrap();
         assert!(evil_zst.starts_with(&ZSTD_MAGIC));
-        let out_evil = tmp.path().join("out-evil");
+        let out_evil = tmp_root.join("out-evil");
         std::fs::create_dir_all(&out_evil).unwrap();
         let err = unpack_tar_strict(&evil_zst[..], &out_evil).unwrap_err();
         assert!(matches!(err, ClientError::InvalidPath(_)), "got {err:?}");
-        assert!(!tmp.path().join("escape.txt").exists());
+        assert!(!tmp_root.join("escape.txt").exists());
 
         // Verify truncated zstd stream returns an error rather than silently succeeding.
         let truncated = &zst_bytes[..zst_bytes.len() / 2];
-        let out_trunc = tmp.path().join("out-trunc");
+        let out_trunc = tmp_root.join("out-trunc");
         std::fs::create_dir_all(&out_trunc).unwrap();
         assert!(unpack_tar_strict(truncated, &out_trunc).is_err());
     }
 
     #[test]
     fn make_fetch_part_path_produces_unique_sibling_hidden_paths() {
-        let dir = Path::new("/tmp/v0.5.0/out");
+        let dir = NormalizedPath::new("/tmp/v0.5.0/out");
         let p_tar_1 = make_fetch_part_path(&dir.join("foo.tar"));
         let p_tar_2 = make_fetch_part_path(&dir.join("foo.tar"));
         let p_bin = make_fetch_part_path(&dir.join("foo.bin"));
         let p_noext = make_fetch_part_path(&dir.join("soldr"));
 
-        assert_eq!(p_tar_1.parent(), Some(dir));
-        assert_eq!(p_bin.parent(), Some(dir));
-        assert_eq!(p_noext.parent(), Some(dir));
+        assert_eq!(p_tar_1.parent(), Some(dir.as_path()));
+        assert_eq!(p_bin.parent(), Some(dir.as_path()));
+        assert_eq!(p_noext.parent(), Some(dir.as_path()));
         assert_ne!(p_tar_1, p_tar_2);
         assert_ne!(p_tar_1, p_bin);
 

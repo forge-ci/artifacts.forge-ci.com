@@ -2,6 +2,7 @@ pub mod auth;
 pub mod env;
 pub mod janitor;
 pub mod memory_store;
+pub mod normalized_path;
 pub mod oidc;
 pub mod protocol;
 pub mod r2;
@@ -11,6 +12,7 @@ pub mod telemetry;
 pub use auth::{AuthConfig, AuthPrincipal, Role, ScopedTokenConfig};
 pub use env::EnvKey;
 pub use janitor::{run_janitor_sweep, JanitorConfig, JanitorReport};
+pub use normalized_path::NormalizedPath;
 pub use oidc::{
     mint_scoped_token, verify_scoped_token, JwkKey, JwksDocument, OidcConfig, OidcError,
     OidcExchange, OidcExchangeResponse, DEFAULT_GITHUB_OIDC_ISSUER, DEFAULT_GITHUB_OIDC_JWKS_URL,

@@ -32,3 +32,6 @@ rand.workspace = true
 reqwest.workspace = true
 rsa.workspace = true
 tempfile.workspace = true
+
+[lints]
+workspace = true

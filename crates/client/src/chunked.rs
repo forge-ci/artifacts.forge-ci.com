@@ -1,14 +1,14 @@
 use std::fmt;
 use std::io::SeekFrom;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use forge_artifacts_core::{
     ArtifactPhase, DirectR2AbortRequest, DirectR2CompleteRequest, DirectR2CompletedPart,
-    DirectR2InitRequest, DirectR2InitResponse, DirectR2PartUrl, RegisterRequest, RegisterResponse,
-    UploadChunkResponse, UploadCompleteResponse,
+    DirectR2InitRequest, DirectR2InitResponse, DirectR2PartUrl, NormalizedPath, RegisterRequest,
+    RegisterResponse, UploadChunkResponse, UploadCompleteResponse,
 };
 use reqwest::{header, Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -249,7 +249,7 @@ struct ChunkSenderContext {
     token: Option<String>,
     clean_key: String,
     upload_id: String,
-    file_path: PathBuf,
+    file_path: NormalizedPath,
     size_bytes: u64,
     sha256: String,
     content_type: String,
@@ -642,7 +642,7 @@ async fn try_init_direct_r2(
 #[derive(Clone)]
 struct DirectR2PartContext {
     http: Client,
-    file_path: PathBuf,
+    file_path: NormalizedPath,
     clean_key: String,
     size_bytes: u64,
     max_chunk_retries: usize,
@@ -952,7 +952,7 @@ async fn upload_parts_direct_r2(
 
     let ctx = DirectR2PartContext {
         http: http.clone(),
-        file_path: req.file_path.to_path_buf(),
+        file_path: NormalizedPath::new(req.file_path),
         clean_key: clean_key.to_string(),
         size_bytes: req.size_bytes,
         max_chunk_retries: opts.max_chunk_retries,
@@ -1221,7 +1221,7 @@ pub async fn upload_file_with_mode(
             token: req.token.map(|t| t.to_string()),
             clean_key: clean_key.to_string(),
             upload_id: upload_id.clone(),
-            file_path: req.file_path.to_path_buf(),
+            file_path: NormalizedPath::new(req.file_path),
             size_bytes: req.size_bytes,
             sha256: req.sha256.to_string(),
             content_type: req.content_type.to_string(),

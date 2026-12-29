@@ -1,5 +1,6 @@
 use std::env;
-use std::path::PathBuf;
+
+use crate::NormalizedPath;
 
 /// Typed registry of all environment variables read by `artifacts.forge-ci.com`
 /// server and `forge-artifact` client/daemon. Mirrors `docs/env.json`.
@@ -235,8 +236,8 @@ impl EnvKey {
         self.get().unwrap_or_else(|| default.to_string())
     }
 
-    pub fn get_path_or(self, default: &str) -> PathBuf {
-        PathBuf::from(self.get_or(default))
+    pub fn get_path_or(self, default: &str) -> NormalizedPath {
+        NormalizedPath::new(self.get_or(default))
     }
 
     pub fn get_u64(self) -> Option<u64> {
@@ -274,11 +275,11 @@ impl EnvKey {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::path::Path;
 
     use serde::Deserialize;
 
     use super::EnvKey;
+    use crate::NormalizedPath;
 
     #[derive(Deserialize)]
     struct EnvRegistryFile {
@@ -292,7 +293,7 @@ mod tests {
 
     #[test]
     fn env_key_matches_docs_env_json() {
-        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest_dir = NormalizedPath::new(env!("CARGO_MANIFEST_DIR"));
         let registry_path = manifest_dir.join("../../docs/env.json");
         let raw = std::fs::read_to_string(&registry_path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", registry_path.display()));

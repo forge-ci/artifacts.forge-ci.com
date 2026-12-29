@@ -12,7 +12,9 @@ use forge_artifact::{
     DEFAULT_UPLOAD_CHUNK_SIZE, DEFAULT_ZSTD_LEVEL, ZSTD_MAGIC,
 };
 use forge_artifacts_core::memory_store::InMemoryObjectStore;
-use forge_artifacts_core::{ArtifactRegistry, AuthConfig, JanitorConfig, RegistryConfig};
+use forge_artifacts_core::{
+    ArtifactRegistry, AuthConfig, JanitorConfig, NormalizedPath, RegistryConfig,
+};
 use forge_artifacts_server::{serve_on_listener, AppState};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -55,7 +57,7 @@ async fn daemon_01_instant_handoff_overlaps_slow_upload_and_live_fetch() {
     let registry = Arc::new(
         ArtifactRegistry::new(
             RegistryConfig {
-                spool_dir: tmp.path().join("server-spool"),
+                spool_dir: NormalizedPath::new(tmp.path()).join("server-spool"),
                 ..Default::default()
             },
             store.clone(),
@@ -80,7 +82,11 @@ async fn daemon_01_instant_handoff_overlaps_slow_upload_and_live_fetch() {
     });
 
     // Start per-runner daemon with 25ms per-chunk delay simulating a slow Dell WAN uplink!
-    let mut dcfg = DaemonConfig::new(&srv_url, "up-secret", tmp.path().join("daemon-spool"));
+    let mut dcfg = DaemonConfig::new(
+        &srv_url,
+        "up-secret",
+        NormalizedPath::new(tmp.path()).join("daemon-spool"),
+    );
     dcfg.upload_chunk_size = 64 * 1024;
     dcfg.test_chunk_delay = Some(Duration::from_millis(25));
     dcfg.local_cache_max_bytes = 0; // Explicitly verify immediate spool cleanup when cache disabled.
@@ -94,14 +100,14 @@ async fn daemon_01_instant_handoff_overlaps_slow_upload_and_live_fetch() {
     });
 
     // Stage fake soldr cross-build bundle (~320 KiB -> 5+ chunks -> >125ms upload time).
-    let dist_dir = tmp.path().join("dist");
+    let dist_dir = NormalizedPath::new(tmp.path()).join("dist");
     std::fs::create_dir_all(dist_dir.join("package")).unwrap();
     let bin_bytes = vec![0x7Fu8; 200 * 1024];
     let archive_bytes = vec![0x28u8; 160 * 1024];
     std::fs::write(dist_dir.join("package/soldr"), &bin_bytes).unwrap();
     std::fs::write(dist_dir.join("macos-arm64-tests.tar.zst"), &archive_bytes).unwrap();
 
-    let bundle_tar = tmp.path().join("bundle.tar");
+    let bundle_tar = NormalizedPath::new(tmp.path()).join("bundle.tar");
     pack_paths_to_tar(
         Some(&dist_dir),
         &[
@@ -135,7 +141,7 @@ async fn daemon_01_instant_handoff_overlaps_slow_upload_and_live_fetch() {
 
     // Immediately start downstream macOS runner fetch while daemon is still slowly uploading!
     let dl_client = ArtifactClient::new(&srv_url, Some("dl-secret".into())).unwrap();
-    let fetched_tar = tmp.path().join("fetched.tar");
+    let fetched_tar = NormalizedPath::new(tmp.path()).join("fetched.tar");
     let fetch_res = dl_client
         .fetch(
             key,
@@ -151,7 +157,7 @@ async fn daemon_01_instant_handoff_overlaps_slow_upload_and_live_fetch() {
     assert_eq!(fetch_res.sha256, expected_sha);
 
     // Extract tar and verify exact binary & nextest archive contents.
-    let extract_dir = tmp.path().join("extracted");
+    let extract_dir = NormalizedPath::new(tmp.path()).join("extracted");
     extract_tar_atomic(&fetched_tar, &extract_dir).unwrap();
     assert_eq!(
         std::fs::read(extract_dir.join("package/soldr")).unwrap(),
@@ -185,7 +191,7 @@ async fn daemon_01_instant_handoff_overlaps_slow_upload_and_live_fetch() {
             .status,
         JobStatus::Completed
     );
-    let leftover = std::fs::read_dir(tmp.path().join("daemon-spool"))
+    let leftover = std::fs::read_dir(NormalizedPath::new(tmp.path()).join("daemon-spool"))
         .unwrap()
         .count();
     assert_eq!(
@@ -206,12 +212,12 @@ async fn daemon_02_offline_retry_crash_recovery_and_r2_direct_fetch() {
     drop(probe);
     let srv_url = format!("http://{srv_addr}");
 
-    let spool_dir = tmp.path().join("daemon-spool");
+    let spool_dir = NormalizedPath::new(tmp.path()).join("daemon-spool");
     let mut dcfg1 = DaemonConfig::new(&srv_url, "up-secret", spool_dir.clone());
     dcfg1.initial_retry_backoff = Duration::from_millis(50);
     let dstate1 = DaemonState::new(dcfg1).await.unwrap();
 
-    let src = tmp.path().join("payload.bin");
+    let src = NormalizedPath::new(tmp.path()).join("payload.bin");
     let data = vec![0x42u8; 48 * 1024];
     std::fs::write(&src, &data).unwrap();
     let expected_sha = hex::encode(Sha256::digest(&data));
@@ -262,7 +268,7 @@ async fn daemon_02_offline_retry_crash_recovery_and_r2_direct_fetch() {
     let registry = Arc::new(
         ArtifactRegistry::new(
             RegistryConfig {
-                spool_dir: tmp.path().join("server-spool"),
+                spool_dir: NormalizedPath::new(tmp.path()).join("server-spool"),
                 ..Default::default()
             },
             live_store.clone(),
@@ -311,7 +317,7 @@ async fn daemon_02_offline_retry_crash_recovery_and_r2_direct_fetch() {
 
     // Downstream client fetches directly from presigned R2 URL (`mode == "r2_direct"`).
     let dl_client = ArtifactClient::new(&srv_url, Some("dl-secret".into())).unwrap();
-    let out = tmp.path().join("out.bin");
+    let out = NormalizedPath::new(tmp.path()).join("out.bin");
     let res = dl_client
         .fetch(key, &out, FetchOptions::default())
         .await
@@ -328,12 +334,12 @@ async fn daemon_03_local_spool_cap_rejects_overflow() {
     let mut dcfg = DaemonConfig::new(
         "http://127.0.0.1:1", // unreachable so job stays queued in local spool
         "tok",
-        tmp.path().join("spool"),
+        NormalizedPath::new(tmp.path()).join("spool"),
     );
     dcfg.max_local_spool_bytes = 1024;
     let dstate = DaemonState::new(dcfg).await.unwrap();
 
-    let big = tmp.path().join("big.bin");
+    let big = NormalizedPath::new(tmp.path()).join("big.bin");
     std::fs::write(&big, vec![0u8; 2048]).unwrap();
     let err = dstate
         .accept_handoff(forge_artifact::HandoffRequest {
@@ -361,7 +367,7 @@ async fn daemon_04_streaming_http_handoff_to_live_fetch() {
     let registry = Arc::new(
         ArtifactRegistry::new(
             RegistryConfig {
-                spool_dir: tmp.path().join("server-spool"),
+                spool_dir: NormalizedPath::new(tmp.path()).join("server-spool"),
                 ..Default::default()
             },
             store.clone(),
@@ -389,7 +395,11 @@ async fn daemon_04_streaming_http_handoff_to_live_fetch() {
     });
 
     // Daemon with `allow_path_handoff = false` (matches non-loopback `docker0` bind!).
-    let mut dcfg = DaemonConfig::new(&srv_url, "up-secret", tmp.path().join("daemon-spool"));
+    let mut dcfg = DaemonConfig::new(
+        &srv_url,
+        "up-secret",
+        NormalizedPath::new(tmp.path()).join("daemon-spool"),
+    );
     dcfg.allow_path_handoff = false;
     dcfg.upload_chunk_size = 64 * 1024;
     dcfg.test_chunk_delay = Some(Duration::from_millis(20));
@@ -426,7 +436,7 @@ async fn daemon_04_streaming_http_handoff_to_live_fetch() {
 
     // Downstream runner joins live cut-through stream and gets exact bytes!
     let dl_client = ArtifactClient::new(&srv_url, Some("dl-secret".into())).unwrap();
-    let out_path = tmp.path().join("fetched.tar");
+    let out_path = NormalizedPath::new(tmp.path()).join("fetched.tar");
     let fetched = dl_client
         .fetch(
             key,
@@ -466,7 +476,7 @@ async fn daemon_04_streaming_http_handoff_to_live_fetch() {
         JobStatus::Completed
     );
     assert_eq!(
-        std::fs::read_dir(tmp.path().join("daemon-spool"))
+        std::fs::read_dir(NormalizedPath::new(tmp.path()).join("daemon-spool"))
             .unwrap()
             .count(),
         0
@@ -477,7 +487,7 @@ async fn daemon_04_streaming_http_handoff_to_live_fetch() {
 #[tokio::test]
 async fn daemon_05_streaming_handoff_507_overflow_unlinks_partial_blob() {
     let tmp = TempDir::new().unwrap();
-    let spool_dir = tmp.path().join("daemon-spool");
+    let spool_dir = NormalizedPath::new(tmp.path()).join("daemon-spool");
     let mut dcfg = DaemonConfig::new("http://127.0.0.1:1", "tok", spool_dir.clone());
     dcfg.max_local_spool_bytes = 4096;
     dcfg.allow_path_handoff = false;
@@ -522,7 +532,7 @@ async fn daemon_05_streaming_handoff_507_overflow_unlinks_partial_blob() {
 #[tokio::test]
 async fn daemon_06_path_handoff_rejected_when_disabled() {
     let tmp = TempDir::new().unwrap();
-    let spool_dir = tmp.path().join("daemon-spool");
+    let spool_dir = NormalizedPath::new(tmp.path()).join("daemon-spool");
     let mut dcfg = DaemonConfig::new("http://127.0.0.1:1", "tok", spool_dir.clone());
     dcfg.allow_path_handoff = false;
     let dstate = DaemonState::new(dcfg).await.unwrap();
@@ -534,7 +544,7 @@ async fn daemon_06_path_handoff_rejected_when_disabled() {
         let _ = axum::serve(d_listener, build_daemon_router(dstate)).await;
     });
 
-    let secret_file = tmp.path().join("host-token");
+    let secret_file = NormalizedPath::new(tmp.path()).join("host-token");
     std::fs::write(&secret_file, "super-secret-host-token").unwrap();
 
     let resp = reqwest::Client::new()
@@ -585,7 +595,7 @@ async fn daemon_07_multi_chunk_9mib_default_4mib_chunks_with_live_cut_through_fe
     let registry = Arc::new(
         ArtifactRegistry::new(
             RegistryConfig {
-                spool_dir: tmp.path().join("server-spool"),
+                spool_dir: NormalizedPath::new(tmp.path()).join("server-spool"),
                 ..Default::default()
             },
             live_store.clone(),
@@ -614,7 +624,11 @@ async fn daemon_07_multi_chunk_9mib_default_4mib_chunks_with_live_cut_through_fe
     });
 
     // Keep default adaptive 512 KiB -> 8 MiB chunk sizes (`DEFAULT_UPLOAD_CHUNK_SIZE`) with 60ms delay per chunk.
-    let mut dcfg = DaemonConfig::new(&srv_url, "up-secret", tmp.path().join("daemon-spool"));
+    let mut dcfg = DaemonConfig::new(
+        &srv_url,
+        "up-secret",
+        NormalizedPath::new(tmp.path()).join("daemon-spool"),
+    );
     assert_eq!(dcfg.upload_first_chunk_size, DEFAULT_FIRST_CHUNK_SIZE);
     assert_eq!(dcfg.upload_first_chunk_size, 512 * 1024);
     assert_eq!(dcfg.upload_chunk_size, DEFAULT_UPLOAD_CHUNK_SIZE);
@@ -645,7 +659,7 @@ async fn daemon_07_multi_chunk_9mib_default_4mib_chunks_with_live_cut_through_fe
     }
     let expected_sha = hex::encode(Sha256::digest(&payload));
 
-    let src_file = tmp.path().join("large-artifact.tar");
+    let src_file = NormalizedPath::new(tmp.path()).join("large-artifact.tar");
     std::fs::write(&src_file, &payload).unwrap();
 
     let key = "soldr/7007/1/windows-x64-gnu.tar";
@@ -667,7 +681,7 @@ async fn daemon_07_multi_chunk_9mib_default_4mib_chunks_with_live_cut_through_fe
 
     // Immediately join live cut-through fetch while daemon streams the three 4 MiB chunks!
     let dl_client = ArtifactClient::new(&srv_url, Some("dl-secret".into())).unwrap();
-    let out_live = tmp.path().join("fetched-live.tar");
+    let out_live = NormalizedPath::new(tmp.path()).join("fetched-live.tar");
     let res_live = dl_client
         .fetch(
             key,
@@ -703,7 +717,7 @@ async fn daemon_07_multi_chunk_9mib_default_4mib_chunks_with_live_cut_through_fe
         JobStatus::Completed
     );
     assert_eq!(
-        std::fs::read_dir(tmp.path().join("daemon-spool"))
+        std::fs::read_dir(NormalizedPath::new(tmp.path()).join("daemon-spool"))
             .unwrap()
             .count(),
         0
@@ -713,7 +727,7 @@ async fn daemon_07_multi_chunk_9mib_default_4mib_chunks_with_live_cut_through_fe
     assert!(m.reader_stall_waits > 0);
 
     // Subsequent fetch hits presigned R2 redirect directly!
-    let out_r2 = tmp.path().join("fetched-r2.tar");
+    let out_r2 = NormalizedPath::new(tmp.path()).join("fetched-r2.tar");
     let res_r2 = dl_client
         .fetch(key, &out_r2, FetchOptions::default())
         .await
@@ -753,7 +767,7 @@ async fn daemon_08_direct_chunked_upload_multi_chunk_and_zero_byte() {
     let registry = Arc::new(
         ArtifactRegistry::new(
             RegistryConfig {
-                spool_dir: tmp.path().join("server-spool"),
+                spool_dir: NormalizedPath::new(tmp.path()).join("server-spool"),
                 ..Default::default()
             },
             live_store.clone(),
@@ -791,7 +805,7 @@ async fn daemon_08_direct_chunked_upload_multi_chunk_and_zero_byte() {
     // Multi-chunk direct upload (200 KiB -> 4 chunks of 64/64/64/8 KiB).
     let data = vec![0x3Cu8; 200 * 1024];
     let data_sha = hex::encode(Sha256::digest(&data));
-    let data_file = tmp.path().join("direct-multi.bin");
+    let data_file = NormalizedPath::new(tmp.path()).join("direct-multi.bin");
     std::fs::write(&data_file, &data).unwrap();
     let res = client
         .upload_file_direct("soldr/8008/1/direct-multi.bin", &data_file, Some(600))
@@ -807,7 +821,7 @@ async fn daemon_08_direct_chunked_upload_multi_chunk_and_zero_byte() {
     );
 
     // Zero-byte direct upload.
-    let empty_file = tmp.path().join("empty.bin");
+    let empty_file = NormalizedPath::new(tmp.path()).join("empty.bin");
     std::fs::write(&empty_file, []).unwrap();
     let empty_sha = hex::encode(Sha256::digest([]));
     let res_empty = client
@@ -852,7 +866,7 @@ async fn daemon_09_zero_temp_streaming_handoff_and_streaming_extract_on_download
     let registry = Arc::new(
         ArtifactRegistry::new(
             RegistryConfig {
-                spool_dir: tmp.path().join("server-spool"),
+                spool_dir: NormalizedPath::new(tmp.path()).join("server-spool"),
                 ..Default::default()
             },
             live_store.clone(),
@@ -879,7 +893,11 @@ async fn daemon_09_zero_temp_streaming_handoff_and_streaming_extract_on_download
         .await;
     });
 
-    let mut dcfg = DaemonConfig::new(&srv_url, "up-secret", tmp.path().join("daemon-spool"));
+    let mut dcfg = DaemonConfig::new(
+        &srv_url,
+        "up-secret",
+        NormalizedPath::new(tmp.path()).join("daemon-spool"),
+    );
     dcfg.allow_path_handoff = false;
     dcfg.upload_chunk_size = 64 * 1024;
     dcfg.test_chunk_delay = Some(Duration::from_millis(25));
@@ -893,7 +911,7 @@ async fn daemon_09_zero_temp_streaming_handoff_and_streaming_extract_on_download
     });
 
     // Build source directory with executable binary + nested archive (> 200 KiB total).
-    let dist_dir = tmp.path().join("dist");
+    let dist_dir = NormalizedPath::new(tmp.path()).join("dist");
     std::fs::create_dir_all(dist_dir.join("package")).unwrap();
     let bin_bytes = vec![0x7Fu8; 140 * 1024];
     let zst_bytes = vec![0x28u8; 120 * 1024];
@@ -933,7 +951,7 @@ async fn daemon_09_zero_temp_streaming_handoff_and_streaming_extract_on_download
 
     // 2. Streaming extract over live `stream_lease` (no daemon_url)!
     let dl_client = ArtifactClient::new(&srv_url, Some("dl-secret".into())).unwrap();
-    let out_stream = tmp.path().join("out-stream");
+    let out_stream = NormalizedPath::new(tmp.path()).join("out-stream");
     let res_stream = dl_client
         .fetch_extract(
             key,
@@ -981,7 +999,7 @@ async fn daemon_09_zero_temp_streaming_handoff_and_streaming_extract_on_download
     }
 
     // 3. Streaming extract over `r2_direct`!
-    let out_r2 = tmp.path().join("out-r2");
+    let out_r2 = NormalizedPath::new(tmp.path()).join("out-r2");
     let res_r2 = dl_client
         .fetch_extract(key, &out_r2, FetchOptions::default())
         .await
@@ -994,7 +1012,7 @@ async fn daemon_09_zero_temp_streaming_handoff_and_streaming_extract_on_download
     );
 
     // 4. Streaming extract over `local_lan`!
-    let out_local = tmp.path().join("out-local");
+    let out_local = NormalizedPath::new(tmp.path()).join("out-local");
     let res_local = dl_client
         .fetch_extract(
             key,
@@ -1041,10 +1059,10 @@ async fn daemon_10_streaming_extract_rejects_sha256_mismatch_and_traversal_leavi
     let tmp = TempDir::new().unwrap();
 
     // Build a valid tar AND an evil traversal tar.
-    let src_dir = tmp.path().join("src");
+    let src_dir = NormalizedPath::new(tmp.path()).join("src");
     std::fs::create_dir_all(&src_dir).unwrap();
     std::fs::write(src_dir.join("good.txt"), b"hello-world").unwrap();
-    let good_tar_path = tmp.path().join("good.tar");
+    let good_tar_path = NormalizedPath::new(tmp.path()).join("good.tar");
     pack_paths_to_tar(Some(&src_dir), &[src_dir.join("good.txt")], &good_tar_path).unwrap();
     let good_tar_bytes = std::fs::read(&good_tar_path).unwrap();
 
@@ -1127,7 +1145,7 @@ async fn daemon_10_streaming_extract_rejects_sha256_mismatch_and_traversal_leavi
     });
 
     // Pre-populate `--out` with a sentinel file that MUST remain untouched on both failures!
-    let out_parent = tmp.path().join("workspace");
+    let out_parent = NormalizedPath::new(tmp.path()).join("workspace");
     let out_dir = out_parent.join("out");
     std::fs::create_dir_all(&out_dir).unwrap();
     std::fs::write(out_dir.join("sentinel.txt"), b"must-remain-untouched").unwrap();
@@ -1207,7 +1225,7 @@ async fn daemon_11_adaptive_chunk_ramp_pipelined_concurrency_and_409_sequential_
         .map(|i| ((i * 31 + 7) & 0xFF) as u8)
         .collect();
     let expected_sha = hex::encode(Sha256::digest(&payload));
-    let payload_file = tmp.path().join("pipelined.bin");
+    let payload_file = NormalizedPath::new(tmp.path()).join("pipelined.bin");
     std::fs::write(&payload_file, &payload).unwrap();
 
     // --- Part A: Concurrent v0.4 mock server ---
@@ -1522,7 +1540,7 @@ async fn daemon_12_local_lru_cache_hits_eviction_ttl_and_wan_fallback() {
     let registry = Arc::new(
         ArtifactRegistry::new(
             RegistryConfig {
-                spool_dir: tmp.path().join("server-spool"),
+                spool_dir: NormalizedPath::new(tmp.path()).join("server-spool"),
                 ..Default::default()
             },
             live_store.clone(),
@@ -1550,7 +1568,11 @@ async fn daemon_12_local_lru_cache_hits_eviction_ttl_and_wan_fallback() {
     });
 
     // Configure local LRU cache to hold at most 20 KiB (fits 2 x 8 KiB artifacts, evicts 3rd!).
-    let mut dcfg = DaemonConfig::new(&srv_url, "up-secret", tmp.path().join("daemon-spool"));
+    let mut dcfg = DaemonConfig::new(
+        &srv_url,
+        "up-secret",
+        NormalizedPath::new(tmp.path()).join("daemon-spool"),
+    );
     dcfg.upload_chunk_size = 4 * 1024;
     dcfg.test_chunk_delay = Some(Duration::from_millis(40));
     dcfg.local_cache_max_bytes = 20 * 1024;
@@ -1639,7 +1661,7 @@ async fn daemon_12_local_lru_cache_hits_eviction_ttl_and_wan_fallback() {
 
     // Verify A is STILL served from completed local LRU cache via `ArtifactClient::fetch` (`mode == "local_lan"`)!
     let dl_client = ArtifactClient::new(&srv_url, Some("dl-secret".into())).unwrap();
-    let out_a = tmp.path().join("fetched-a.bin");
+    let out_a = NormalizedPath::new(tmp.path()).join("fetched-a.bin");
     let res_a = dl_client
         .fetch(
             key_a,
@@ -1739,7 +1761,7 @@ async fn daemon_12_local_lru_cache_hits_eviction_ttl_and_wan_fallback() {
     );
 
     // Fetch B with `daemon_url` set -> misses local cache (404) and transparently falls back to WAN `r2_direct`!
-    let out_b = tmp.path().join("fetched-b.bin");
+    let out_b = NormalizedPath::new(tmp.path()).join("fetched-b.bin");
     let res_b = dl_client
         .fetch(
             key_b,
@@ -1755,7 +1777,11 @@ async fn daemon_12_local_lru_cache_hits_eviction_ttl_and_wan_fallback() {
     assert_eq!(std::fs::read(&out_b).unwrap(), data_b);
 
     // Verify TTL expiration cleans up cached blobs automatically!
-    let mut ttl_cfg = DaemonConfig::new(&srv_url, "up-secret", tmp.path().join("ttl-spool"));
+    let mut ttl_cfg = DaemonConfig::new(
+        &srv_url,
+        "up-secret",
+        NormalizedPath::new(tmp.path()).join("ttl-spool"),
+    );
     ttl_cfg.local_cache_max_bytes = 1024 * 1024;
     ttl_cfg.local_cache_ttl = Duration::from_millis(120);
     let ttl_state = DaemonState::new(ttl_cfg).await.unwrap();
@@ -1815,11 +1841,19 @@ async fn daemon_13_peer_lan_proxy_read_only_and_loop_prevention() {
     let peer_b_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let peer_b_addr = peer_b_listener.local_addr().unwrap();
 
-    let mut cfg_a = DaemonConfig::new("http://127.0.0.1:1", "tok", tmp.path().join("spool-a"));
+    let mut cfg_a = DaemonConfig::new(
+        "http://127.0.0.1:1",
+        "tok",
+        NormalizedPath::new(tmp.path()).join("spool-a"),
+    );
     cfg_a.peer_url = Some(format!("http://{peer_b_addr}"));
     let state_a = DaemonState::new(cfg_a).await.unwrap();
 
-    let mut cfg_b = DaemonConfig::new("http://127.0.0.1:1", "tok", tmp.path().join("spool-b"));
+    let mut cfg_b = DaemonConfig::new(
+        "http://127.0.0.1:1",
+        "tok",
+        NormalizedPath::new(tmp.path()).join("spool-b"),
+    );
     cfg_b.peer_url = Some(format!("http://{peer_a_addr}"));
     let state_b = DaemonState::new(cfg_b).await.unwrap();
 
@@ -2017,7 +2051,11 @@ async fn daemon_14_upload_priority_queue_orders_high_before_normal_before_low() 
     });
 
     // Single upload worker slot so queued jobs MUST wait in the priority queue!
-    let mut dcfg = DaemonConfig::new(&m_url, "tok", tmp.path().join("prio-spool"));
+    let mut dcfg = DaemonConfig::new(
+        &m_url,
+        "tok",
+        NormalizedPath::new(tmp.path()).join("prio-spool"),
+    );
     dcfg.max_concurrent_uploads = 1;
     let dstate = DaemonState::new(dcfg).await.unwrap();
     let dstate_check = dstate.clone();
@@ -2122,7 +2160,7 @@ async fn daemon_15_streaming_zstd_handoff_and_transparent_magic_byte_extract() {
     let registry = Arc::new(
         ArtifactRegistry::new(
             RegistryConfig {
-                spool_dir: tmp.path().join("server-spool"),
+                spool_dir: NormalizedPath::new(tmp.path()).join("server-spool"),
                 ..Default::default()
             },
             live_store.clone(),
@@ -2149,7 +2187,11 @@ async fn daemon_15_streaming_zstd_handoff_and_transparent_magic_byte_extract() {
         .await;
     });
 
-    let mut dcfg = DaemonConfig::new(&srv_url, "up-secret", tmp.path().join("daemon-spool"));
+    let mut dcfg = DaemonConfig::new(
+        &srv_url,
+        "up-secret",
+        NormalizedPath::new(tmp.path()).join("daemon-spool"),
+    );
     dcfg.allow_path_handoff = false;
     dcfg.upload_chunk_size = 64 * 1024;
     dcfg.test_chunk_delay = Some(Duration::from_millis(20));
@@ -2163,7 +2205,7 @@ async fn daemon_15_streaming_zstd_handoff_and_transparent_magic_byte_extract() {
     });
 
     // Stage a compressible directory tree (simulating cross-built binary + nested config).
-    let dist_dir = tmp.path().join("dist");
+    let dist_dir = NormalizedPath::new(tmp.path()).join("dist");
     std::fs::create_dir_all(dist_dir.join("package/sub")).unwrap();
     let bin_bytes: Vec<u8> = b"\x7fELF-forge-ci-compressible-binary-section-0123456789abcdef\n"
         .iter()
@@ -2206,7 +2248,7 @@ async fn daemon_15_streaming_zstd_handoff_and_transparent_magic_byte_extract() {
         other => panic!("expected Daemon handoff, got {other:?}"),
     };
 
-    let out_raw = tmp.path().join("out-raw");
+    let out_raw = NormalizedPath::new(tmp.path()).join("out-raw");
     let res_raw = dl_client
         .fetch_extract(
             raw_key,
@@ -2273,7 +2315,7 @@ async fn daemon_15_streaming_zstd_handoff_and_transparent_magic_byte_extract() {
     );
 
     // 2a. Extract over live cut-through `stream_lease` (same key suffix `.tar`, auto-sniffs zstd magic!).
-    let out_zstd_stream = tmp.path().join("out-zstd-stream");
+    let out_zstd_stream = NormalizedPath::new(tmp.path()).join("out-zstd-stream");
     let res_zstd_stream = dl_client
         .fetch_extract(
             zstd_key,
@@ -2305,8 +2347,8 @@ async fn daemon_15_streaming_zstd_handoff_and_transparent_magic_byte_extract() {
             .mode();
         assert_eq!(mode & 0o777, 0o755);
         assert_eq!(
-            std::fs::read_link(out_zstd_stream.join("package/soldr-link")).unwrap(),
-            std::path::PathBuf::from("soldr")
+            NormalizedPath::read_link(out_zstd_stream.join("package/soldr-link")).unwrap(),
+            NormalizedPath::from("soldr")
         );
     }
 
@@ -2331,7 +2373,7 @@ async fn daemon_15_streaming_zstd_handoff_and_transparent_magic_byte_extract() {
     );
 
     // 2b. Extract over `r2_direct`.
-    let out_zstd_r2 = tmp.path().join("out-zstd-r2");
+    let out_zstd_r2 = NormalizedPath::new(tmp.path()).join("out-zstd-r2");
     let res_zstd_r2 = dl_client
         .fetch_extract(zstd_key, &out_zstd_r2, FetchOptions::default())
         .await
@@ -2344,7 +2386,7 @@ async fn daemon_15_streaming_zstd_handoff_and_transparent_magic_byte_extract() {
     );
 
     // 2c. Extract over `local_lan`.
-    let out_zstd_local = tmp.path().join("out-zstd-local");
+    let out_zstd_local = NormalizedPath::new(tmp.path()).join("out-zstd-local");
     let res_zstd_local = dl_client
         .fetch_extract(
             zstd_key,
@@ -2384,7 +2426,7 @@ async fn daemon_15_streaming_zstd_handoff_and_transparent_magic_byte_extract() {
         .get_bytes(fb_key)
         .unwrap()
         .starts_with(&ZSTD_MAGIC));
-    let out_fb = tmp.path().join("out-fb");
+    let out_fb = NormalizedPath::new(tmp.path()).join("out-fb");
     dl_client
         .fetch_extract(fb_key, &out_fb, FetchOptions::default())
         .await
@@ -2395,7 +2437,7 @@ async fn daemon_15_streaming_zstd_handoff_and_transparent_magic_byte_extract() {
     );
 
     // --- 3. `--compress auto`: bypasses already-compressed inputs, compresses raw directories ---
-    let already_dir = tmp.path().join("already-compressed");
+    let already_dir = NormalizedPath::new(tmp.path()).join("already-compressed");
     std::fs::create_dir_all(&already_dir).unwrap();
     let pre_zst = vec![0x28u8, 0xB5, 0x2F, 0xFD, 0x11, 0x22, 0x33, 0x44];
     let pre_gz = vec![0x1Fu8, 0x8B, 0x08, 0x00, 0xAA, 0xBB, 0xCC, 0xDD];
@@ -2443,7 +2485,7 @@ async fn daemon_15_streaming_zstd_handoff_and_transparent_magic_byte_extract() {
         !stored_auto_skip.starts_with(&ZSTD_MAGIC),
         "CompressionMode::Auto must bypass zstd when all inputs are already .zst/.gz"
     );
-    let out_auto_skip = tmp.path().join("out-auto-skip");
+    let out_auto_skip = NormalizedPath::new(tmp.path()).join("out-auto-skip");
     dl_client
         .fetch_extract(auto_skip_key, &out_auto_skip, FetchOptions::default())
         .await
@@ -2496,7 +2538,7 @@ async fn daemon_15_streaming_zstd_handoff_and_transparent_magic_byte_extract() {
         stored_auto.starts_with(&ZSTD_MAGIC),
         "CompressionMode::Auto must engage streaming zstd for uncompressed binary/text directories"
     );
-    let out_auto = tmp.path().join("out-auto");
+    let out_auto = NormalizedPath::new(tmp.path()).join("out-auto");
     dl_client
         .fetch_extract(auto_compress_key, &out_auto, FetchOptions::default())
         .await
@@ -2677,7 +2719,7 @@ async fn daemon_16_hybrid_direct_r2_upload_zero_auth_retries_and_relay_fallback(
     probe.put_delay_ms.store(60, Ordering::Relaxed);
     let store = start_mock_r2_store(probe.clone()).await;
 
-    let server_spool = tmp.path().join("server-spool");
+    let server_spool = NormalizedPath::new(tmp.path()).join("server-spool");
     let registry = Arc::new(
         ArtifactRegistry::new(
             RegistryConfig {
@@ -2711,7 +2753,11 @@ async fn daemon_16_hybrid_direct_r2_upload_zero_auth_retries_and_relay_fallback(
     });
 
     // Start daemon with direct-to-R2 threshold = 128 KiB and max_in_flight_chunks = 3.
-    let mut dcfg = DaemonConfig::new(&srv_url, "up-secret", tmp.path().join("daemon-spool"));
+    let mut dcfg = DaemonConfig::new(
+        &srv_url,
+        "up-secret",
+        NormalizedPath::new(tmp.path()).join("daemon-spool"),
+    );
     dcfg.direct_r2_min_bytes = 128 * 1024;
     dcfg.max_in_flight_chunks = 3;
     dcfg.initial_retry_backoff = Duration::from_millis(15);
@@ -2759,7 +2805,7 @@ async fn daemon_16_hybrid_direct_r2_upload_zero_auth_retries_and_relay_fallback(
     );
 
     let dl_client = ArtifactClient::new(&srv_url, Some("dl-secret".into())).unwrap();
-    let out_direct = tmp.path().join("fetched-direct.tar");
+    let out_direct = NormalizedPath::new(tmp.path()).join("fetched-direct.tar");
     let fetched = dl_client
         .fetch(
             direct_key,
@@ -2830,7 +2876,7 @@ async fn daemon_16_hybrid_direct_r2_upload_zero_auth_retries_and_relay_fallback(
     assert_eq!(healthz["relay_uploads"], 0);
 
     // --- Subtest B: Direct ArtifactClient fallback reports `"mode": "direct_r2"` telemetry ---
-    let direct_file = tmp.path().join("cli-direct.tar");
+    let direct_file = NormalizedPath::new(tmp.path()).join("cli-direct.tar");
     std::fs::write(&direct_file, &payload).unwrap();
     let up_client = ArtifactClient::new(&srv_url, Some("up-secret".into()))
         .unwrap()
@@ -3058,7 +3104,7 @@ async fn daemon_17_persistent_local_lru_cache_restart_expiry_and_orphan_reaping(
     let registry = Arc::new(
         ArtifactRegistry::new(
             RegistryConfig {
-                spool_dir: tmp.path().join("server-spool"),
+                spool_dir: NormalizedPath::new(tmp.path()).join("server-spool"),
                 ..Default::default()
             },
             store,
@@ -3085,7 +3131,7 @@ async fn daemon_17_persistent_local_lru_cache_restart_expiry_and_orphan_reaping(
         .await;
     });
 
-    let spool_dir = tmp.path().join("daemon-spool");
+    let spool_dir = NormalizedPath::new(tmp.path()).join("daemon-spool");
     let mut cfg1 = DaemonConfig::new(&srv_url, "up-secret", spool_dir.clone());
     cfg1.local_cache_max_bytes = 64 * 1024;
     cfg1.local_cache_ttl = Duration::from_secs(300);
@@ -3319,7 +3365,7 @@ async fn daemon_18_healthz_atomic_counters_local_peer_miss_direct_r2_and_relay()
     let registry = Arc::new(
         ArtifactRegistry::new(
             RegistryConfig {
-                spool_dir: tmp.path().join("server-spool"),
+                spool_dir: NormalizedPath::new(tmp.path()).join("server-spool"),
                 r2_part_size: 64 * 1024,
                 direct_r2_min_bytes: 128 * 1024,
                 ..Default::default()
@@ -3352,7 +3398,11 @@ async fn daemon_18_healthz_atomic_counters_local_peer_miss_direct_r2_and_relay()
     let peer_b_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let peer_b_addr = peer_b_listener.local_addr().unwrap();
 
-    let mut cfg_b = DaemonConfig::new(&srv_url, "up-secret", tmp.path().join("spool-b"));
+    let mut cfg_b = DaemonConfig::new(
+        &srv_url,
+        "up-secret",
+        NormalizedPath::new(tmp.path()).join("spool-b"),
+    );
     cfg_b.direct_r2_min_bytes = 128 * 1024;
     let state_b = DaemonState::new(cfg_b).await.unwrap();
     let main_b_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3370,7 +3420,11 @@ async fn daemon_18_healthz_atomic_counters_local_peer_miss_direct_r2_and_relay()
         }
     });
 
-    let mut cfg_a = DaemonConfig::new(&srv_url, "up-secret", tmp.path().join("spool-a"));
+    let mut cfg_a = DaemonConfig::new(
+        &srv_url,
+        "up-secret",
+        NormalizedPath::new(tmp.path()).join("spool-a"),
+    );
     cfg_a.direct_r2_min_bytes = 128 * 1024;
     cfg_a.peer_url = Some(format!("http://{peer_b_addr}"));
     let state_a = DaemonState::new(cfg_a).await.unwrap();
@@ -3643,7 +3697,11 @@ async fn daemon_19_ttl_forwarding_across_handoff_restart_relay_direct_r2_and_fal
     });
 
     // Daemon with direct_r2_min_bytes = 64 bytes so both direct-r2/init and relay paths see TTL!
-    let mut dcfg = DaemonConfig::new(&m_url, "up-tok", tmp.path().join("daemon-spool"));
+    let mut dcfg = DaemonConfig::new(
+        &m_url,
+        "up-tok",
+        NormalizedPath::new(tmp.path()).join("daemon-spool"),
+    );
     dcfg.direct_r2_min_bytes = 64;
     let dstate = DaemonState::new(dcfg).await.unwrap();
     let dstate_check = dstate.clone();
@@ -3668,7 +3726,7 @@ async fn daemon_19_ttl_forwarding_across_handoff_restart_relay_direct_r2_and_fal
 
     // 2. `ArtifactClient::handoff` sends `X-Artifact-Ttl-Secs: 1234` to daemon -> forwarded to
     //    `register`, `direct-r2/init`, and `upload-chunk`!
-    let f1 = tmp.path().join("f1.bin");
+    let f1 = NormalizedPath::new(tmp.path()).join("f1.bin");
     std::fs::write(&f1, vec![0x41u8; 128]).unwrap();
     let client = ArtifactClient::new(&m_url, Some("up-tok".into()))
         .unwrap()
@@ -3773,10 +3831,10 @@ async fn daemon_19_ttl_forwarding_across_handoff_restart_relay_direct_r2_and_fal
 
     // 4. `POST /handoff` with `ttl_secs: Some(2345)` persists into `.job.json`, survives restart,
     //    and forwards `2345` to upstream when daemon restarts!
-    let offline_spool = tmp.path().join("offline-ttl-spool");
+    let offline_spool = NormalizedPath::new(tmp.path()).join("offline-ttl-spool");
     let dcfg_off = DaemonConfig::new("http://127.0.0.1:1", "up-tok", offline_spool.clone());
     let dstate_off = DaemonState::new(dcfg_off).await.unwrap();
-    let f3 = tmp.path().join("f3.bin");
+    let f3 = NormalizedPath::new(tmp.path()).join("f3.bin");
     std::fs::write(&f3, vec![0x43u8; 128]).unwrap();
     let key3 = "soldr/1900/1/post-handoff-restart.bin";
     let r3 = dstate_off
@@ -3936,7 +3994,7 @@ async fn daemon_20_purge_prefix_client_and_cli_subcommand() {
     let registry = Arc::new(
         ArtifactRegistry::new(
             RegistryConfig {
-                spool_dir: tmp.path().join("server-spool"),
+                spool_dir: NormalizedPath::new(tmp.path()).join("server-spool"),
                 ..Default::default()
             },
             store.clone(),
@@ -3964,7 +4022,7 @@ async fn daemon_20_purge_prefix_client_and_cli_subcommand() {
     });
 
     let up_client = ArtifactClient::new(&srv_url, Some("up-secret".into())).unwrap();
-    let sample = tmp.path().join("sample.bin");
+    let sample = NormalizedPath::new(tmp.path()).join("sample.bin");
     std::fs::write(&sample, vec![0x77u8; 4096]).unwrap();
     for k in [
         "soldr/run-99/1/a.bin",
@@ -4071,7 +4129,11 @@ async fn daemon_21_bounded_terminal_jobs_pruning_monotonic_healthz_and_atomic_sp
         let _ = axum::serve(m_listener, router).await;
     });
 
-    let mut dcfg = DaemonConfig::new(&m_url, "up-tok", tmp.path().join("daemon-spool"));
+    let mut dcfg = DaemonConfig::new(
+        &m_url,
+        "up-tok",
+        NormalizedPath::new(tmp.path()).join("daemon-spool"),
+    );
     dcfg.max_retained_terminal_jobs = 3;
     dcfg.local_cache_max_bytes = 0;
     let dstate = DaemonState::new(dcfg).await.unwrap();
@@ -4229,7 +4291,7 @@ async fn daemon_22_concurrent_fetch_same_stem_unique_part_files_and_raii_cleanup
         let _ = axum::serve(listener, router).await;
     });
 
-    let out_dir = tmp.path().join("shared-out");
+    let out_dir = NormalizedPath::new(tmp.path()).join("shared-out");
     let foo_tar = out_dir.join("foo.tar");
     let foo_bin = out_dir.join("foo.bin");
     let bad_tar = out_dir.join("bad.tar");
@@ -4297,11 +4359,11 @@ async fn daemon_23_presigned_r2_get_transient_500_retries_on_fetch_and_extract()
     let tmp = TempDir::new().unwrap();
 
     // Build a real tar archive containing a binary file so both `fetch` and `fetch_extract` can verify it.
-    let src_dir = tmp.path().join("src");
+    let src_dir = NormalizedPath::new(tmp.path()).join("src");
     std::fs::create_dir_all(src_dir.join("bin")).unwrap();
     let bin_bytes = vec![0x5Au8; 64 * 1024];
     std::fs::write(src_dir.join("bin/tool"), &bin_bytes).unwrap();
-    let tar_path = tmp.path().join("bundle.tar");
+    let tar_path = NormalizedPath::new(tmp.path()).join("bundle.tar");
     pack_paths_to_tar(Some(&src_dir), &[src_dir.join("bin")], &tar_path).unwrap();
     let tar_bytes = Arc::new(std::fs::read(&tar_path).unwrap());
     let tar_sha = hex::encode(Sha256::digest(tar_bytes.as_slice()));
@@ -4378,7 +4440,7 @@ async fn daemon_23_presigned_r2_get_transient_500_retries_on_fetch_and_extract()
     let registry = Arc::new(
         ArtifactRegistry::new(
             RegistryConfig {
-                spool_dir: tmp.path().join("server-spool"),
+                spool_dir: NormalizedPath::new(tmp.path()).join("server-spool"),
                 ..Default::default()
             },
             store.clone(),
@@ -4413,7 +4475,7 @@ async fn daemon_23_presigned_r2_get_transient_500_retries_on_fetch_and_extract()
     // 1. `fetch()` via `RedirectR2`: 2 consecutive HTTP 500s followed by 200 OK -> succeeds!
     fail_next_500s.store(2, Ordering::SeqCst);
     get_attempts.store(0, Ordering::SeqCst);
-    let out_fetch = tmp.path().join("fetched-redirect.tar");
+    let out_fetch = NormalizedPath::new(tmp.path()).join("fetched-redirect.tar");
     let res_fetch = dl_client
         .fetch(
             key,
@@ -4437,7 +4499,7 @@ async fn daemon_23_presigned_r2_get_transient_500_retries_on_fetch_and_extract()
     // 2. `fetch_extract()` via `RedirectR2`: 2 consecutive HTTP 500s followed by 200 OK -> succeeds!
     fail_next_500s.store(2, Ordering::SeqCst);
     get_attempts.store(0, Ordering::SeqCst);
-    let out_extract = tmp.path().join("extracted-redirect");
+    let out_extract = NormalizedPath::new(tmp.path()).join("extracted-redirect");
     let res_extract = dl_client
         .fetch_extract(
             key,
@@ -4507,7 +4569,7 @@ async fn daemon_23_presigned_r2_get_transient_500_retries_on_fetch_and_extract()
     // 3. `fetch()` via `StreamLease` 302 redirect -> R2 returns 2x 500 then 200 OK!
     fail_next_500s.store(2, Ordering::SeqCst);
     get_attempts.store(0, Ordering::SeqCst);
-    let out_stream_fetch = tmp.path().join("fetched-stream-302.tar");
+    let out_stream_fetch = NormalizedPath::new(tmp.path()).join("fetched-stream-302.tar");
     let res_sf = stream_dl_client
         .fetch(
             key,
@@ -4526,7 +4588,7 @@ async fn daemon_23_presigned_r2_get_transient_500_retries_on_fetch_and_extract()
     // 4. `fetch_extract()` via `StreamLease` 302 redirect -> R2 returns 2x 500 then 200 OK!
     fail_next_500s.store(2, Ordering::SeqCst);
     get_attempts.store(0, Ordering::SeqCst);
-    let out_stream_extract = tmp.path().join("extracted-stream-302");
+    let out_stream_extract = NormalizedPath::new(tmp.path()).join("extracted-stream-302");
     let res_se = stream_dl_client
         .fetch_extract(
             key,
@@ -4583,7 +4645,7 @@ async fn start_direct_r2_stack(
 ) -> DirectR2Stack {
     let store = start_mock_r2_store(probe).await;
     let mut rcfg = RegistryConfig {
-        spool_dir: tmp.path().join("server-spool"),
+        spool_dir: NormalizedPath::new(tmp.path()).join("server-spool"),
         r2_part_size: 64 * 1024,
         direct_r2_min_bytes: 128 * 1024,
         ..Default::default()
@@ -4609,7 +4671,11 @@ async fn start_direct_r2_stack(
         .await;
     });
 
-    let mut dcfg = DaemonConfig::new(&srv_url, "up-secret", tmp.path().join("daemon-spool"));
+    let mut dcfg = DaemonConfig::new(
+        &srv_url,
+        "up-secret",
+        NormalizedPath::new(tmp.path()).join("daemon-spool"),
+    );
     dcfg.direct_r2_min_bytes = 128 * 1024;
     dcfg.max_in_flight_chunks = 1;
     dcfg.initial_retry_backoff = Duration::from_millis(15);
@@ -4685,7 +4751,7 @@ async fn daemon_24_janitor_never_aborts_live_direct_r2_upload_but_reaps_abandone
     let payload = direct_r2_payload(256 * 1024, 7);
     let expected_sha = hex::encode(Sha256::digest(&payload));
     let key = "soldr/2400/1/slow-direct.tar";
-    let src = tmp.path().join("slow-direct.tar");
+    let src = NormalizedPath::new(tmp.path()).join("slow-direct.tar");
     std::fs::write(&src, &payload).unwrap();
 
     let client = ArtifactClient::new(&stack.srv_url, Some("up-secret".into())).unwrap();
@@ -4727,7 +4793,7 @@ async fn daemon_24_janitor_never_aborts_live_direct_r2_upload_but_reaps_abandone
     assert_eq!(stack.store.get_bytes(key).unwrap(), payload);
 
     let dl = ArtifactClient::new(&stack.srv_url, Some("dl-secret".into())).unwrap();
-    let out = tmp.path().join("slow-direct.out");
+    let out = NormalizedPath::new(tmp.path()).join("slow-direct.out");
     let fetched = dl
         .fetch(
             key,
@@ -4809,7 +4875,7 @@ async fn daemon_25_no_such_upload_mid_upload_restarts_with_new_upload_id_and_res
     let payload = direct_r2_payload(5 * 64 * 1024 - 1000, 3);
     let expected_sha = hex::encode(Sha256::digest(&payload));
     let key = "soldr/2500/1/lost-session.tar";
-    let src = tmp.path().join("lost-session.tar");
+    let src = NormalizedPath::new(tmp.path()).join("lost-session.tar");
     std::fs::write(&src, &payload).unwrap();
 
     let client = ArtifactClient::new(&stack.srv_url, Some("up-secret".into())).unwrap();
@@ -4850,7 +4916,7 @@ async fn daemon_25_no_such_upload_mid_upload_restarts_with_new_upload_id_and_res
     assert_eq!(stack.store.get_bytes(key).unwrap(), payload);
 
     let dl = ArtifactClient::new(&stack.srv_url, Some("dl-secret".into())).unwrap();
-    let out = tmp.path().join("lost-session.out");
+    let out = NormalizedPath::new(tmp.path()).join("lost-session.out");
     dl.fetch(
         key,
         &out,
@@ -4888,7 +4954,7 @@ async fn daemon_26_handoff_reports_failure_when_upload_never_commits() {
 
     let payload = direct_r2_payload(256 * 1024, 11);
     let key = "soldr/2600/1/never-commits.tar";
-    let src = tmp.path().join("never-commits.tar");
+    let src = NormalizedPath::new(tmp.path()).join("never-commits.tar");
     std::fs::write(&src, &payload).unwrap();
 
     let client = ArtifactClient::new(&stack.srv_url, Some("up-secret".into())).unwrap();
@@ -4934,7 +5000,7 @@ async fn daemon_26_handoff_reports_failure_when_upload_never_commits() {
     let fetched = dl
         .fetch(
             key,
-            &tmp.path().join("never-commits.out"),
+            &NormalizedPath::new(tmp.path()).join("never-commits.out"),
             FetchOptions {
                 wait_for_registration: Duration::from_millis(500),
                 ..Default::default()

@@ -1,21 +1,17 @@
 # syntax=docker/dockerfile:1
 # Multi-stage Rust build for artifacts.forge-ci.com.
-# Runs rustfmt, clippy (-D warnings), and the full adversarial test suite inside
-# the image build so Render cannot deploy code that fails any gate.
+# Runs the full adversarial test suite inside the image build so Render cannot
+# deploy broken binaries; formatting and Clippy are gated in CI via
+# `soldr lint --check` (GEN-039).
 
 FROM rust:1-bookworm AS builder
 WORKDIR /src
 
-# Install rustfmt & clippy for the in-build gate.
-RUN rustup component add rustfmt clippy
-
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
 
-# Run full quality & adversarial test gates before producing the release binary.
-RUN cargo fmt --all -- --check \
- && cargo clippy --workspace --all-targets -- -D warnings \
- && cargo test --workspace --all-targets \
+# Run the adversarial test suite before producing the release binaries.
+RUN cargo test --workspace --all-targets \
  && cargo build --release --bin forge-artifacts-server --bin forge-artifact \
  && strip target/release/forge-artifacts-server target/release/forge-artifact
 

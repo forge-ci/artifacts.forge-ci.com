@@ -12,7 +12,9 @@ use forge_artifacts_core::memory_store::InMemoryObjectStore;
 use forge_artifacts_core::r2::{
     MultipartUploadInfo, ObjectHead, ObjectListItem, ObjectStore, StoreError,
 };
-use forge_artifacts_core::{run_janitor_sweep, ArtifactRegistry, JanitorConfig, RegistryConfig};
+use forge_artifacts_core::{
+    run_janitor_sweep, ArtifactRegistry, JanitorConfig, NormalizedPath, RegistryConfig,
+};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
@@ -174,7 +176,7 @@ async fn setup() -> (Arc<ArtifactRegistry>, Arc<HookStore>, tempfile::TempDir) {
         registry: OnceLock::new(),
     });
     let config = RegistryConfig {
-        spool_dir: dir.path().to_path_buf(),
+        spool_dir: NormalizedPath::new(dir.path()),
         ..Default::default()
     };
     let registry = Arc::new(ArtifactRegistry::new(config, store.clone()).await.unwrap());

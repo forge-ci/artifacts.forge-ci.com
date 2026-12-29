@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::SeekFrom;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -14,7 +14,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
-use forge_artifacts_core::{validate_artifact_key, ByteRange, RegisterRequest, RegisterResponse};
+use forge_artifacts_core::{
+    validate_artifact_key, ByteRange, NormalizedPath, RegisterRequest, RegisterResponse,
+};
 use futures::StreamExt;
 use http_body_util::BodyExt;
 use reqwest::Client;
@@ -102,7 +104,7 @@ pub struct DaemonConfig {
     /// Bearer upload token for `artifacts.forge-ci.com`.
     pub upload_token: String,
     /// Local spool directory for pending/in-flight artifact blobs and job manifests.
-    pub spool_dir: PathBuf,
+    pub spool_dir: NormalizedPath,
     /// Maximum concurrent WAN uploads per runner host (prevents uplink thrashing).
     pub max_concurrent_uploads: usize,
     /// Hard cap on local spool disk usage.
@@ -141,12 +143,12 @@ impl DaemonConfig {
     pub fn new(
         upstream_url: impl Into<String>,
         upload_token: impl Into<String>,
-        spool_dir: PathBuf,
+        spool_dir: impl Into<NormalizedPath>,
     ) -> Self {
         Self {
             upstream_url: upstream_url.into().trim_end_matches('/').to_string(),
             upload_token: upload_token.into(),
-            spool_dir,
+            spool_dir: spool_dir.into(),
             max_concurrent_uploads: 3,
             max_local_spool_bytes: 20 * 1024 * 1024 * 1024, // 20 GiB
             max_retries: 8,
@@ -179,7 +181,7 @@ pub enum JobStatus {
 pub struct JobRecord {
     pub job_id: String,
     pub key: String,
-    pub blob_path: PathBuf,
+    pub blob_path: NormalizedPath,
     pub size_bytes: u64,
     pub sha256: String,
     pub content_type: String,
@@ -199,7 +201,7 @@ pub struct JobRecord {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HandoffRequest {
     pub key: String,
-    pub src_path: PathBuf,
+    pub src_path: NormalizedPath,
     #[serde(default)]
     pub ttl_secs: Option<u64>,
     #[serde(default)]
@@ -303,7 +305,7 @@ fn prune_terminal_jobs(
 
 #[derive(Debug, Clone)]
 pub struct CachedBlob {
-    pub path: PathBuf,
+    pub path: NormalizedPath,
     pub size_bytes: u64,
     pub sha256: String,
     pub content_type: String,
@@ -385,7 +387,7 @@ impl LocalBlobCache {
         }
     }
 
-    fn evict_expired(&mut self, ttl: Duration) -> Vec<PathBuf> {
+    fn evict_expired(&mut self, ttl: Duration) -> Vec<NormalizedPath> {
         let now = Instant::now();
         let expired_keys: Vec<String> = self
             .entries
@@ -403,7 +405,11 @@ impl LocalBlobCache {
         removed_paths
     }
 
-    fn evict_over_budget(&mut self, max_bytes: u64, protected_key: Option<&str>) -> Vec<PathBuf> {
+    fn evict_over_budget(
+        &mut self,
+        max_bytes: u64,
+        protected_key: Option<&str>,
+    ) -> Vec<NormalizedPath> {
         let mut removed_paths = Vec::new();
         while self.total_bytes > max_bytes {
             let victim = self
@@ -427,13 +433,13 @@ impl LocalBlobCache {
     fn insert(
         &mut self,
         key: String,
-        path: PathBuf,
+        path: NormalizedPath,
         size_bytes: u64,
         sha256: String,
         content_type: String,
         max_bytes: u64,
         ttl: Duration,
-    ) -> Vec<PathBuf> {
+    ) -> Vec<NormalizedPath> {
         let mut to_remove = self.evict_expired(ttl);
         if let Some(prev) = self.entries.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(prev.size_bytes);
@@ -465,14 +471,18 @@ impl LocalBlobCache {
         to_remove
     }
 
-    fn remove_key(&mut self, key: &str) -> Option<PathBuf> {
+    fn remove_key(&mut self, key: &str) -> Option<NormalizedPath> {
         self.entries.remove(key).map(|removed| {
             self.total_bytes = self.total_bytes.saturating_sub(removed.size_bytes);
             removed.path
         })
     }
 
-    fn get_and_touch(&mut self, key: &str, ttl: Duration) -> (Option<CachedBlob>, Vec<PathBuf>) {
+    fn get_and_touch(
+        &mut self,
+        key: &str,
+        ttl: Duration,
+    ) -> (Option<CachedBlob>, Vec<NormalizedPath>) {
         let now = Instant::now();
         if let Some(entry) = self.entries.get(key) {
             if now.duration_since(entry.cached_at) >= ttl {
@@ -494,7 +504,7 @@ impl LocalBlobCache {
 }
 
 async fn persist_cache_index(
-    cache_dir: &Path,
+    cache_dir: &NormalizedPath,
     local_cache: &RwLock<LocalBlobCache>,
     persist_lock: &AsyncMutex<()>,
 ) {
@@ -609,11 +619,11 @@ struct WorkerCtx {
 }
 
 impl WorkerCtx {
-    fn manifest_path(&self, job_id: &str) -> PathBuf {
+    fn manifest_path(&self, job_id: &str) -> NormalizedPath {
         self.config.spool_dir.join(format!("{job_id}.job.json"))
     }
 
-    fn cache_dir(&self) -> PathBuf {
+    fn cache_dir(&self) -> NormalizedPath {
         self.config.spool_dir.join("cache")
     }
 
@@ -936,10 +946,10 @@ pub struct DaemonState {
     _shutdown: Arc<ShutdownSignal>,
 }
 
-struct TempBlobGuard(Option<PathBuf>);
+struct TempBlobGuard(Option<NormalizedPath>);
 
 impl TempBlobGuard {
-    fn new(path: PathBuf) -> Self {
+    fn new(path: NormalizedPath) -> Self {
         Self(Some(path))
     }
 
@@ -984,7 +994,7 @@ impl Drop for InFlightBytesGuard {
 struct StagedBlob {
     job_id: String,
     key: String,
-    blob_path: PathBuf,
+    blob_path: NormalizedPath,
     size_bytes: u64,
     sha256: String,
     ttl_secs: Option<u64>,
@@ -1122,7 +1132,7 @@ impl DaemonState {
         if self.config.local_cache_max_bytes == 0 {
             if let Ok(mut rd) = tokio::fs::read_dir(&cache_dir).await {
                 while let Ok(Some(ent)) = rd.next_entry().await {
-                    let path = ent.path();
+                    let path = NormalizedPath::from_tokio_dir_entry(&ent);
                     if tokio::fs::remove_file(&path).await.is_err() {
                         let _ = tokio::fs::remove_dir_all(&path).await;
                     }
@@ -1259,7 +1269,7 @@ impl DaemonState {
         let mut reaped_orphans = 0usize;
         if let Ok(mut rd) = tokio::fs::read_dir(&cache_dir).await {
             while let Ok(Some(ent)) = rd.next_entry().await {
-                let path = ent.path();
+                let path = NormalizedPath::from_tokio_dir_entry(&ent);
                 let keep = ent
                     .file_name()
                     .to_str()
@@ -1292,7 +1302,7 @@ impl DaemonState {
         let mut recovered = Vec::new();
         let mut rd = tokio::fs::read_dir(&self.config.spool_dir).await?;
         while let Some(ent) = rd.next_entry().await? {
-            let path = ent.path();
+            let path = NormalizedPath::from_tokio_dir_entry(&ent);
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                 if name.ends_with(".job.json") {
                     if let Ok(bytes) = tokio::fs::read(&path).await {
@@ -1342,7 +1352,7 @@ impl DaemonState {
         Ok(())
     }
 
-    fn manifest_path(&self, job_id: &str) -> PathBuf {
+    fn manifest_path(&self, job_id: &str) -> NormalizedPath {
         self.config.spool_dir.join(format!("{job_id}.job.json"))
     }
 
@@ -2157,7 +2167,7 @@ mod tests {
         JobRecord {
             job_id: id.to_string(),
             key: format!("soldr/1/1/{id}.bin"),
-            blob_path: PathBuf::from(format!("/tmp/{id}.blob")),
+            blob_path: NormalizedPath::new(format!("/tmp/{id}.blob")),
             size_bytes: 1024,
             sha256: "0".repeat(64),
             content_type: "application/octet-stream".to_string(),

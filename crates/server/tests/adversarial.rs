@@ -11,9 +11,9 @@ use forge_artifacts_core::{
     mint_scoped_token, AdminSummaryResponse, ArtifactPhase, ArtifactRegistry, AuthConfig,
     DeletePrefixResponse, DirectR2CompleteRequest, DirectR2CompletedPart, DirectR2InitRequest,
     DirectR2InitResponse, DiskUsage, JanitorConfig, JanitorReport, LeaseResponse,
-    MultipartUploadInfo, ObjectStore, OidcConfig, OidcExchange, OidcExchangeResponse,
-    RegisterRequest, RegisterResponse, RegistryConfig, Role, ScopedTokenConfig, SweepRequest,
-    UploadChunkResponse, UploadCompleteResponse,
+    MultipartUploadInfo, NormalizedPath, ObjectStore, OidcConfig, OidcExchange,
+    OidcExchangeResponse, RegisterRequest, RegisterResponse, RegistryConfig, Role,
+    ScopedTokenConfig, SweepRequest, UploadChunkResponse, UploadCompleteResponse,
 };
 use forge_artifacts_server::{serve_on_listener, spawn_background_janitor, AppState};
 use futures::StreamExt;
@@ -52,7 +52,7 @@ impl TestHarness {
             .try_init();
         let tmp = TempDir::new().unwrap();
         let mut rcfg = RegistryConfig {
-            spool_dir: tmp.path().join("spool"),
+            spool_dir: NormalizedPath::new(tmp.path()).join("spool"),
             ..Default::default()
         };
         let mut jcfg = JanitorConfig::default();
@@ -99,7 +99,12 @@ impl TestHarness {
         std::fs::read_dir(&self.state.registry.config.spool_dir)
             .unwrap()
             .filter_map(|e| e.ok())
-            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("spool"))
+            .filter(|e| {
+                NormalizedPath::from_dir_entry(e)
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    == Some("spool")
+            })
             .count()
     }
 
@@ -3128,7 +3133,7 @@ async fn adv_26_hybrid_direct_r2_presigned_multipart_and_relay_fallback() {
             subject: Some("soldr".into()),
         }]);
     let rcfg = RegistryConfig {
-        spool_dir: tmp.path().join("spool"),
+        spool_dir: NormalizedPath::new(tmp.path()).join("spool"),
         max_artifact_bytes: 512 * 1024,
         r2_part_size: 64 * 1024,
         direct_r2_min_bytes: 128 * 1024,
@@ -3937,7 +3942,7 @@ async fn adv_30_per_upload_ttl_and_direct_r2_telemetry_counters() {
     );
     let max_ttl = 3600u64;
     let rcfg = RegistryConfig {
-        spool_dir: tmp.path().join("spool"),
+        spool_dir: NormalizedPath::new(tmp.path()).join("spool"),
         default_ttl_secs: 1800,
         max_ttl_secs: max_ttl,
         r2_part_size: 64 * 1024,
@@ -4443,7 +4448,7 @@ async fn bench_compare_upload_paths() {
     let d_reg = Arc::new(
         ArtifactRegistry::new(
             RegistryConfig {
-                spool_dir: tmp.path().join("spool"),
+                spool_dir: NormalizedPath::new(tmp.path()).join("spool"),
                 r2_part_size,
                 direct_r2_min_bytes: r2_part_size,
                 ..Default::default()

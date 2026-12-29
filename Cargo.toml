@@ -18,6 +18,10 @@ targets = ["x86_64-unknown-linux-gnu"]
 [workspace.metadata.soldr.lint]
 steps = ["fmt", "clippy"]
 
+[workspace.lints.clippy]
+disallowed_types = "deny"
+disallowed_methods = "deny"
+
 # forge-ci/ci.yml#585 (RUST-035) canonical third-party dependency profile.
 [profile.dev.package."*"]
 debug = false

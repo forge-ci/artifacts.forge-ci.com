@@ -34,3 +34,6 @@ zstd.workspace = true
 [dev-dependencies]
 forge-artifacts-server = { path = "../server" }
 tempfile.workspace = true
+
+[lints]
+workspace = true

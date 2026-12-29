@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,6 +28,7 @@ use crate::protocol::{
 };
 use crate::r2::{ObjectStore, StoreError, MULTIPART_PART_SIZE};
 use crate::telemetry::{ServiceStats, DEFAULT_RSS_WARN_BYTES};
+use crate::NormalizedPath;
 
 /// Size of disk read chunks streamed to HTTP downloaders (64 KiB).
 pub const STREAM_CHUNK_SIZE: usize = 64 * 1024;
@@ -230,7 +230,7 @@ pub enum SpoolError {
 
 #[derive(Debug, Clone)]
 pub struct RegistryConfig {
-    pub spool_dir: PathBuf,
+    pub spool_dir: NormalizedPath,
     pub max_artifact_bytes: u64,
     pub max_spool_bytes: u64,
     pub default_ttl_secs: u64,
@@ -272,7 +272,7 @@ pub const DEFAULT_DIRECT_R2_SESSION_TIMEOUT_SECS: u64 = 3600;
 impl Default for RegistryConfig {
     fn default() -> Self {
         Self {
-            spool_dir: PathBuf::from("/tmp/forge-artifacts-spool"),
+            spool_dir: NormalizedPath::new("/tmp/forge-artifacts-spool"),
             max_artifact_bytes: 2 * 1024 * 1024 * 1024, // 2 GiB
             max_spool_bytes: 8 * 1024 * 1024 * 1024,    // 8 GiB
             default_ttl_secs: DEFAULT_TTL_SECS,
@@ -398,7 +398,7 @@ pub struct ChunkedWriter {
 pub struct ArtifactEntry {
     pub key: String,
     pub spool_id: String,
-    pub spool_path: PathBuf,
+    pub spool_path: NormalizedPath,
     pub state: Mutex<EntryState>,
     pub chunked_writer: tokio::sync::Mutex<Option<ChunkedWriter>>,
     pub progress_tx: watch::Sender<UploadProgress>,
@@ -721,7 +721,7 @@ impl ArtifactRegistry {
         // Clean up any orphaned `.spool` files from a prior crashed server instance.
         let mut rd = tokio::fs::read_dir(&config.spool_dir).await?;
         while let Some(ent) = rd.next_entry().await? {
-            let path = ent.path();
+            let path = NormalizedPath::from_tokio_dir_entry(&ent);
             if path.extension().and_then(|e| e.to_str()) == Some("spool") {
                 let _ = tokio::fs::remove_file(&path).await;
             }
@@ -3750,7 +3750,7 @@ mod tests {
         let store = crate::memory_store::make_memory_store("https://r2.test.local/bucket");
         let reg = ArtifactRegistry::new(
             RegistryConfig {
-                spool_dir: tmp.path().join("spool"),
+                spool_dir: NormalizedPath::new(tmp.path()).join("spool"),
                 ..Default::default()
             },
             store,
@@ -3822,7 +3822,7 @@ mod tests {
         let store = crate::memory_store::make_memory_store("https://r2.test.local/bucket");
         let reg = ArtifactRegistry::new(
             RegistryConfig {
-                spool_dir: tmp.path().join("spool"),
+                spool_dir: NormalizedPath::new(tmp.path()).join("spool"),
                 ..Default::default()
             },
             store,

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use forge_artifacts_core::memory_store::InMemoryObjectStore;
 use forge_artifacts_core::{
-    ArtifactPhase, ArtifactRegistry, AuthConfig, JanitorConfig, RegistryConfig,
+    ArtifactPhase, ArtifactRegistry, AuthConfig, JanitorConfig, NormalizedPath, RegistryConfig,
 };
 use forge_artifacts_server::{spawn_background_janitor, AppState};
 
@@ -15,7 +15,7 @@ async fn spool_sweeps_continue_while_the_r2_pass_hangs() {
     let store = Arc::new(InMemoryObjectStore::default());
     store.set_list_delay(Duration::from_secs(3600));
     let config = RegistryConfig {
-        spool_dir: dir.path().to_path_buf(),
+        spool_dir: NormalizedPath::new(dir.path()),
         pending_timeout: Duration::from_millis(25),
         ..Default::default()
     };

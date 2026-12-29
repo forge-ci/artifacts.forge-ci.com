@@ -1,5 +1,4 @@
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
@@ -9,7 +8,7 @@ use forge_artifact::{
     DEFAULT_LOCAL_CACHE_MAX_BYTES, DEFAULT_LOCAL_CACHE_TTL_SECS, DEFAULT_MAX_IN_FLIGHT_CHUNKS,
     DEFAULT_UPLOAD_CHUNK_SIZE, DEFAULT_ZSTD_LEVEL,
 };
-use forge_artifacts_core::EnvKey;
+use forge_artifacts_core::{EnvKey, NormalizedPath};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -45,13 +44,13 @@ enum Command {
         #[arg(long, env = EnvKey::ForgeArtifactUploadToken.name(), default_value = "")]
         upload_token: String,
         #[arg(long, env = EnvKey::ForgeArtifactUploadTokenFile.name())]
-        upload_token_file: Option<PathBuf>,
+        upload_token_file: Option<NormalizedPath>,
         #[arg(
             long,
             env = EnvKey::ForgeArtifactSpoolDir.name(),
             default_value = "/var/cache/forge-artifact-uploader"
         )]
-        spool_dir: PathBuf,
+        spool_dir: NormalizedPath,
         #[arg(long, env = EnvKey::ForgeArtifactMaxConcurrent.name(), default_value_t = 3)]
         max_concurrent_uploads: usize,
         #[arg(long, env = EnvKey::ForgeArtifactMaxSpoolBytes.name(), default_value_t = 20 * 1024 * 1024 * 1024)]
@@ -110,9 +109,9 @@ enum Command {
         key: String,
         /// One or more files/directories to bundle (or a single file if `--raw-file` is set).
         #[arg(long = "path", required = true)]
-        paths: Vec<PathBuf>,
+        paths: Vec<NormalizedPath>,
         #[arg(long)]
-        base_dir: Option<PathBuf>,
+        base_dir: Option<NormalizedPath>,
         /// Upload the single `--path` file as-is without tar wrapping.
         #[arg(long)]
         raw_file: bool,
@@ -173,7 +172,7 @@ enum Command {
         key: String,
         /// Output file path (or extraction directory when `--extract` is set).
         #[arg(long)]
-        out: PathBuf,
+        out: NormalizedPath,
         #[arg(long)]
         extract: bool,
         #[arg(long, env = EnvKey::ForgeArtifactUploaderUrl.name())]

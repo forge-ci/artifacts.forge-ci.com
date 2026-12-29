@@ -17,14 +17,13 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  # ci-plan: .github/scripts/ci_plan.py::ArtifactsCiPlan
   verify:
     name: Verify attestation
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      attested: ${{ steps.verify.outputs.attested }}
-      trusted: ${{ steps.verify.outputs.trusted }}
-      skip_lint: ${{ steps.verify.outputs.skip_lint }}
+      plan: ${{ steps.plan.outputs.plan }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,11 +35,25 @@ jobs:
           git -C "$RUNNER_TEMP/ci-lint" fetch --depth 1 https://github.com/forge-ci/ci.yml.git f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
           git -C "$RUNNER_TEMP/ci-lint" checkout --detach FETCH_HEAD
           PYTHONPATH="$RUNNER_TEMP/ci-lint" python3 -m ci_lint local-gate verify --repo . --trust --github-output
+      - name: Emit typed CI plan
+        id: plan
+        env:
+          ATTESTED: ${{ steps.verify.outputs.attested }}
+          TRUSTED: ${{ steps.verify.outputs.trusted }}
+          SKIP_LINT: ${{ steps.verify.outputs.skip_lint }}
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+          python3 .github/scripts/ci_plan.py \
+            --attested "$ATTESTED" \
+            --trusted "$TRUSTED" \
+            --skip-lint "$SKIP_LINT" \
+            --github-output "$GITHUB_OUTPUT"
 
   pool-lint:
     name: Select lint runner
     needs: [verify]
-    if: ${{ !cancelled() && needs.verify.outputs.skip_lint != 'true' }}
+    if: ${{ fromJSON(needs.verify.outputs.plan).run_lint }}
     runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
     timeout-minutes: 2
     permissions:
@@ -80,8 +93,8 @@ jobs:
   lint:
     name: Lint
     needs: [verify, pool-lint]
-    if: ${{ !cancelled() && needs.verify.outputs.skip_lint != 'true' }}
-    runs-on: ${{ fromJSON(needs.pool-lint.outputs.runs-on) }}
+    if: ${{ fromJSON(needs.verify.outputs.plan).run_lint }}
+    runs-on: ${{ fromJSON(needs.pool-lint.outputs.runs-on || '["ubuntu-24.04"]') }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -92,7 +105,7 @@ jobs:
   test:
     name: Test
     needs: [pool-test]
-    runs-on: ${{ fromJSON(needs.pool-test.outputs.runs-on) }}
+    runs-on: ${{ fromJSON(needs.pool-test.outputs.runs-on || '["ubuntu-24.04"]') }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4

@@ -15,6 +15,7 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use forge_artifacts_core::{validate_artifact_key, ByteRange, RegisterRequest, RegisterResponse};
+use futures::stream::FuturesUnordered;
 use futures::StreamExt;
 use http_body_util::BodyExt;
 use reqwest::Client;
@@ -22,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock};
+use tokio::sync::{watch, Mutex as AsyncMutex, Notify, RwLock};
 use tokio_util::io::ReaderStream;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
@@ -31,6 +32,10 @@ use crate::chunked::{
     upload_file_with_mode, ChunkedUploadOptions, ChunkedUploadRequest, UploadMode,
     DEFAULT_DIRECT_R2_MIN_BYTES, DEFAULT_FIRST_CHUNK_SIZE, DEFAULT_MAX_IN_FLIGHT_CHUNKS,
     DEFAULT_UPLOAD_CHUNK_SIZE,
+};
+use crate::client::{
+    download_r2_to_file_with_resume, DEFAULT_R2_GET_INITIAL_BACKOFF, DEFAULT_R2_GET_MAX_ATTEMPTS,
+    DEFAULT_R2_GET_MAX_BACKOFF,
 };
 
 /// Default local completed-blob LRU cache capacity (4 GiB).
@@ -47,6 +52,18 @@ pub const DEFAULT_MAX_RETAINED_TERMINAL_JOBS: usize = 256;
 
 /// Default maximum age (24 hours) for retaining terminal (`Completed`/`Failed`) job records in memory.
 pub const DEFAULT_TERMINAL_JOB_RETENTION_SECS: u64 = 24 * 3600;
+
+/// Default per-read socket stall timeout for daemon HTTP clients (upstream, peer, R2).
+pub const DEFAULT_DAEMON_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default TCP keepalive probe interval for daemon HTTP clients.
+pub const DEFAULT_DAEMON_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+
+/// Default connect + response-header timeout when probing LAN peers.
+pub const DEFAULT_PEER_HEADER_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Default per-frame body stall timeout for `PUT /v1/handoff/{*key}`.
+pub const DEFAULT_STREAM_HANDOFF_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Persistent local LRU cache index filename inside `spool_dir/cache/`.
 const CACHE_INDEX_FILENAME: &str = "cache-index.json";
@@ -129,8 +146,20 @@ pub struct DaemonConfig {
     pub local_cache_max_bytes: u64,
     /// TTL for entries in the local completed-artifact LRU cache.
     pub local_cache_ttl: Duration,
-    /// Optional peer daemon read-only LAN URL (e.g. `http://192.168.1.56:7892`) for LAN fallback.
+    /// Optional legacy single peer daemon read-only LAN URL for LAN fallback.
+    /// Prefer [`Self::peer_urls`] for multi-peer LAN meshes; if both are set, `peer_url` is
+    /// merged into `peer_urls` (deduplicated).
     pub peer_url: Option<String>,
+    /// Optional peer daemon read-only LAN URLs (e.g. `http://192.168.1.56:7892`) for LAN fallback.
+    pub peer_urls: Vec<String>,
+    /// Per-read socket stall timeout for daemon upstream/peer/R2 HTTP clients (default 30s).
+    pub read_timeout: Duration,
+    /// Connect + response-header timeout when probing LAN peers (default 2s).
+    pub peer_header_timeout: Duration,
+    /// Per-frame body stall timeout for streaming `PUT /v1/handoff/{*key}` uploads (default 30s).
+    pub stream_handoff_frame_timeout: Duration,
+    /// Initial backoff delay for presigned R2 GET / Range-resume retries during read-through.
+    pub r2_get_initial_backoff: Duration,
     /// Maximum number of terminal (`Completed`/`Failed`) job records kept in memory for `/status/{id}`.
     pub max_retained_terminal_jobs: usize,
     /// Maximum age for terminal (`Completed`/`Failed`) job records kept in memory.
@@ -160,10 +189,25 @@ impl DaemonConfig {
             local_cache_max_bytes: DEFAULT_LOCAL_CACHE_MAX_BYTES,
             local_cache_ttl: Duration::from_secs(DEFAULT_LOCAL_CACHE_TTL_SECS),
             peer_url: None,
+            peer_urls: Vec::new(),
+            read_timeout: DEFAULT_DAEMON_READ_TIMEOUT,
+            peer_header_timeout: DEFAULT_PEER_HEADER_TIMEOUT,
+            stream_handoff_frame_timeout: DEFAULT_STREAM_HANDOFF_FRAME_TIMEOUT,
+            r2_get_initial_backoff: DEFAULT_R2_GET_INITIAL_BACKOFF,
             max_retained_terminal_jobs: DEFAULT_MAX_RETAINED_TERMINAL_JOBS,
             terminal_job_retention: Duration::from_secs(DEFAULT_TERMINAL_JOB_RETENTION_SECS),
         }
     }
+}
+
+/// Request body for `POST /v1/read-through/{*key}` single-flight WAN read-through caching.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadThroughRequest {
+    pub url: String,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub expected_size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -922,13 +966,68 @@ impl WorkerCtx {
 }
 
 #[derive(Clone)]
+struct InFlightResult {
+    path: PathBuf,
+    size_bytes: u64,
+    sha256: String,
+    content_type: String,
+    /// Keeps an uncached temp blob alive while concurrent waiters open it.
+    _temp_guard: Option<Arc<TempBlobGuard>>,
+}
+
+#[derive(Clone)]
+enum InFlightState {
+    Pending,
+    Ready(InFlightResult),
+    Failed(String),
+}
+
+struct InFlightDownload {
+    tx: watch::Sender<InFlightState>,
+}
+
+struct InFlightCleanupGuard {
+    key: String,
+    map: Arc<StdMutex<HashMap<String, Arc<InFlightDownload>>>>,
+    tx: watch::Sender<InFlightState>,
+}
+
+impl Drop for InFlightCleanupGuard {
+    fn drop(&mut self) {
+        if matches!(*self.tx.borrow(), InFlightState::Pending) {
+            let _ = self
+                .tx
+                .send(InFlightState::Failed("read-through task aborted".into()));
+        }
+        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.key);
+    }
+}
+
+fn normalize_peer_urls(peer_url: Option<String>, peer_urls: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in peer_url.into_iter().chain(peer_urls) {
+        for part in raw.split(',') {
+            let normalized = part.trim().trim_end_matches('/').to_string();
+            if !normalized.is_empty() && seen.insert(normalized.clone()) {
+                out.push(normalized);
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone)]
 pub struct DaemonState {
     pub config: Arc<DaemonConfig>,
     pub http: Client,
+    r2_http: Client,
     peer_http: Client,
     pub jobs: Arc<RwLock<HashMap<String, JobRecord>>>,
     local_cache: Arc<RwLock<LocalBlobCache>>,
     cache_index_lock: Arc<AsyncMutex<()>>,
+    in_flight_fetches: Arc<StdMutex<HashMap<String, Arc<InFlightDownload>>>>,
     pub metrics: Arc<DaemonMetrics>,
     queue: Arc<PriorityQueue>,
     active_spool_bytes: Arc<AtomicU64>,
@@ -994,20 +1093,32 @@ struct StagedBlob {
 
 impl DaemonState {
     pub async fn new(mut config: DaemonConfig) -> Result<Self, std::io::Error> {
-        config.peer_url = config
-            .peer_url
-            .take()
-            .map(|u| u.trim().trim_end_matches('/').to_string())
-            .filter(|u| !u.is_empty());
+        let normalized_peers = normalize_peer_urls(
+            config.peer_url.take(),
+            std::mem::take(&mut config.peer_urls),
+        );
+        config.peer_url = normalized_peers.first().cloned();
+        config.peer_urls = normalized_peers;
 
         tokio::fs::create_dir_all(&config.spool_dir).await?;
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(15))
+            .read_timeout(config.read_timeout)
+            .tcp_keepalive(DEFAULT_DAEMON_TCP_KEEPALIVE)
             .timeout(Duration::from_secs(1800))
             .build()
             .expect("reqwest client");
+        let r2_http = Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(config.read_timeout)
+            .tcp_keepalive(DEFAULT_DAEMON_TCP_KEEPALIVE)
+            .timeout(Duration::from_secs(1800))
+            .build()
+            .expect("reqwest r2 client");
         let peer_http = Client::builder()
-            .connect_timeout(Duration::from_millis(500))
+            .connect_timeout(Duration::from_millis(500).min(config.peer_header_timeout))
+            .read_timeout(config.read_timeout)
+            .tcp_keepalive(DEFAULT_DAEMON_TCP_KEEPALIVE)
             .timeout(Duration::from_secs(600))
             .build()
             .expect("reqwest peer client");
@@ -1016,6 +1127,7 @@ impl DaemonState {
         let jobs = Arc::new(RwLock::new(HashMap::new()));
         let local_cache = Arc::new(RwLock::new(LocalBlobCache::default()));
         let cache_index_lock = Arc::new(AsyncMutex::new(()));
+        let in_flight_fetches = Arc::new(StdMutex::new(HashMap::new()));
         let metrics = Arc::new(DaemonMetrics::default());
         let queue = Arc::new(PriorityQueue::new());
         let active_spool_bytes = Arc::new(AtomicU64::new(0));
@@ -1029,10 +1141,12 @@ impl DaemonState {
         let state = Self {
             config: config.clone(),
             http: http.clone(),
+            r2_http,
             peer_http,
             jobs: jobs.clone(),
             local_cache: local_cache.clone(),
             cache_index_lock: cache_index_lock.clone(),
+            in_flight_fetches,
             metrics: metrics.clone(),
             queue: queue.clone(),
             active_spool_bytes: active_spool_bytes.clone(),
@@ -1551,7 +1665,29 @@ impl DaemonState {
         let mut size_bytes = 0u64;
         let mut in_flight = InFlightBytesGuard::new(self.in_flight_bytes.clone());
 
-        while let Some(frame_res) = body.frame().await {
+        let frame_timeout = self.config.stream_handoff_frame_timeout;
+        loop {
+            let frame_res = match tokio::time::timeout(frame_timeout, body.frame()).await {
+                Ok(Some(res)) => res,
+                Ok(None) => break,
+                Err(_) => {
+                    drop(file);
+                    warn!(
+                        key = %key,
+                        job_id = %job_id,
+                        received_bytes = size_bytes,
+                        timeout_ms = frame_timeout.as_millis() as u64,
+                        "streaming handoff body stalled past per-frame timeout; aborting"
+                    );
+                    return Err((
+                        StatusCode::REQUEST_TIMEOUT,
+                        format!(
+                            "streaming handoff stalled for {}ms after {size_bytes} bytes",
+                            frame_timeout.as_millis()
+                        ),
+                    ));
+                }
+            };
             let frame = match frame_res {
                 Ok(f) => f,
                 Err(e) => {
@@ -1762,13 +1898,14 @@ async fn hash_file(path: &Path) -> Result<(u64, String), std::io::Error> {
     Ok((total, hex::encode(hasher.finalize())))
 }
 
-/// Primary daemon HTTP router (handoff + status + local LRU cache + healthz).
+/// Primary daemon HTTP router (handoff + status + local LRU cache + read-through + healthz).
 pub fn build_daemon_router(state: DaemonState) -> Router {
     Router::new()
         .route("/healthz", get(handle_daemon_healthz))
         .route("/handoff", post(handle_daemon_handoff))
         .route("/v1/handoff/{*key}", put(handle_daemon_stream_handoff))
         .route("/v1/local/{*key}", get(handle_daemon_local_get))
+        .route("/v1/read-through/{*key}", post(handle_daemon_read_through))
         .route("/status/{job_id}", get(handle_daemon_status))
         .with_state(state)
 }
@@ -2031,6 +2168,77 @@ async fn serve_local_file_response(
     (StatusCode::OK, resp_headers, Body::from_stream(stream)).into_response()
 }
 
+enum PeerProbeOutcome {
+    Hit(reqwest::Response),
+    RangeNotSatisfiable(Option<HeaderValue>),
+    Miss,
+}
+
+async fn probe_peers_concurrently(
+    state: &DaemonState,
+    key: &str,
+    range_hdr: Option<&str>,
+) -> PeerProbeOutcome {
+    if state.config.peer_urls.is_empty() {
+        return PeerProbeOutcome::Miss;
+    }
+    let header_timeout = state.config.peer_header_timeout;
+    let mut probes = FuturesUnordered::new();
+    for peer_url in &state.config.peer_urls {
+        let endpoint = format!("{peer_url}/v1/local/{key}");
+        let mut req = state.peer_http.get(&endpoint).header(PEER_HOP_HEADER, "1");
+        if let Some(r) = range_hdr {
+            req = req.header(header::RANGE, r);
+        }
+        let peer_label = peer_url.clone();
+        probes.push(async move {
+            let res = tokio::time::timeout(header_timeout, req.send()).await;
+            (peer_label, res)
+        });
+    }
+
+    let mut range_416: Option<Option<HeaderValue>> = None;
+    while let Some((peer_label, outcome)) = probes.next().await {
+        match outcome {
+            Ok(Ok(resp))
+                if resp.status() == StatusCode::OK
+                    || resp.status() == StatusCode::PARTIAL_CONTENT =>
+            {
+                return PeerProbeOutcome::Hit(resp);
+            }
+            Ok(Ok(resp)) if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE => {
+                if range_416.is_none() {
+                    range_416 = Some(resp.headers().get(header::CONTENT_RANGE).cloned());
+                }
+            }
+            Ok(Ok(resp)) => {
+                debug!(
+                    key = %key,
+                    peer = %peer_label,
+                    status = resp.status().as_u16(),
+                    "peer LAN lookup missed"
+                );
+            }
+            Ok(Err(e)) => {
+                debug!(key = %key, peer = %peer_label, error = %e, "peer LAN lookup failed");
+            }
+            Err(_) => {
+                debug!(
+                    key = %key,
+                    peer = %peer_label,
+                    timeout_ms = header_timeout.as_millis() as u64,
+                    "peer LAN lookup timed out"
+                );
+            }
+        }
+    }
+
+    if let Some(content_range) = range_416 {
+        return PeerProbeOutcome::RangeNotSatisfiable(content_range);
+    }
+    PeerProbeOutcome::Miss
+}
+
 async fn handle_daemon_local_get(
     State(state): State<DaemonState>,
     AxumPath(raw_key): AxumPath<String>,
@@ -2066,68 +2274,49 @@ async fn handle_daemon_local_get(
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         == Some("1");
-    if !is_peer_hop {
-        if let Some(ref peer_url) = state.config.peer_url {
-            let endpoint = format!("{peer_url}/v1/local/{key}");
-            let mut req = state.peer_http.get(&endpoint).header(PEER_HOP_HEADER, "1");
-            if let Some(ref r) = range_hdr {
-                req = req.header(header::RANGE, r);
+    if !is_peer_hop && !state.config.peer_urls.is_empty() {
+        match probe_peers_concurrently(&state, &key, range_hdr.as_deref()).await {
+            PeerProbeOutcome::Hit(resp) => {
+                let status = resp.status();
+                let mut out_headers = HeaderMap::new();
+                for name in [
+                    header::CONTENT_TYPE,
+                    header::CONTENT_LENGTH,
+                    header::CONTENT_RANGE,
+                    header::ACCEPT_RANGES,
+                ] {
+                    if let Some(val) = resp.headers().get(&name) {
+                        out_headers.insert(name, val.clone());
+                    }
+                }
+                if let Some(val) = resp.headers().get("x-artifact-sha256") {
+                    out_headers.insert("x-artifact-sha256", val.clone());
+                }
+                out_headers.insert("x-artifact-mode", HeaderValue::from_static("peer-lan"));
+                state.metrics.peer_lan_hits.fetch_add(1, Ordering::Relaxed);
+                let peer_metrics = state.metrics.clone();
+                let stream = resp.bytes_stream().inspect(move |res| {
+                    if let Ok(chunk) = res {
+                        peer_metrics
+                            .peer_lan_bytes_served
+                            .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                    }
+                });
+                return (status, out_headers, Body::from_stream(stream)).into_response();
             }
-            match req.send().await {
-                Ok(resp)
-                    if resp.status() == StatusCode::OK
-                        || resp.status() == StatusCode::PARTIAL_CONTENT =>
-                {
-                    let status = resp.status();
-                    let mut out_headers = HeaderMap::new();
-                    for name in [
-                        header::CONTENT_TYPE,
-                        header::CONTENT_LENGTH,
-                        header::CONTENT_RANGE,
-                        header::ACCEPT_RANGES,
-                    ] {
-                        if let Some(val) = resp.headers().get(&name) {
-                            out_headers.insert(name, val.clone());
-                        }
-                    }
-                    if let Some(val) = resp.headers().get("x-artifact-sha256") {
-                        out_headers.insert("x-artifact-sha256", val.clone());
-                    }
-                    out_headers.insert("x-artifact-mode", HeaderValue::from_static("peer-lan"));
-                    state.metrics.peer_lan_hits.fetch_add(1, Ordering::Relaxed);
-                    let peer_metrics = state.metrics.clone();
-                    let stream = resp.bytes_stream().inspect(move |res| {
-                        if let Ok(chunk) = res {
-                            peer_metrics
-                                .peer_lan_bytes_served
-                                .fetch_add(chunk.len() as u64, Ordering::Relaxed);
-                        }
-                    });
-                    return (status, out_headers, Body::from_stream(stream)).into_response();
+            PeerProbeOutcome::RangeNotSatisfiable(content_range) => {
+                let mut out_headers = HeaderMap::new();
+                if let Some(val) = content_range {
+                    out_headers.insert(header::CONTENT_RANGE, val);
                 }
-                Ok(resp) if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE => {
-                    let mut out_headers = HeaderMap::new();
-                    if let Some(val) = resp.headers().get(header::CONTENT_RANGE) {
-                        out_headers.insert(header::CONTENT_RANGE, val.clone());
-                    }
-                    return (
-                        StatusCode::RANGE_NOT_SATISFIABLE,
-                        out_headers,
-                        Body::empty(),
-                    )
-                        .into_response();
-                }
-                Ok(resp) => {
-                    debug!(
-                        key = %key,
-                        status = resp.status().as_u16(),
-                        "peer LAN lookup missed"
-                    );
-                }
-                Err(e) => {
-                    debug!(key = %key, error = %e, "peer LAN lookup failed");
-                }
+                return (
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    out_headers,
+                    Body::empty(),
+                )
+                    .into_response();
             }
+            PeerProbeOutcome::Miss => {}
         }
     }
 
@@ -2136,6 +2325,258 @@ async fn handle_daemon_local_get(
         .local_cache_misses
         .fetch_add(1, Ordering::Relaxed);
     daemon_error_response(StatusCode::NOT_FOUND, "artifact not in local cache")
+}
+
+async fn run_read_through_leader(
+    state: DaemonState,
+    key: String,
+    req: ReadThroughRequest,
+    tx: watch::Sender<InFlightState>,
+) {
+    let _cleanup = InFlightCleanupGuard {
+        key: key.clone(),
+        map: state.in_flight_fetches.clone(),
+        tx: tx.clone(),
+    };
+
+    // Re-check local cache under single-flight leadership to close any finish-vs-insert race.
+    if let Some((_file, size_bytes, sha256, content_type)) = state.open_local_blob(&key).await {
+        let sha_matches = req
+            .expected_sha256
+            .as_deref()
+            .map(|exp| exp.eq_ignore_ascii_case(&sha256))
+            .unwrap_or(true);
+        if sha_matches {
+            let cached_path = {
+                let cache = state.local_cache.read().await;
+                cache.entries.get(&key).map(|e| e.path.clone())
+            };
+            if let Some(path) = cached_path {
+                let _ = tx.send(InFlightState::Ready(InFlightResult {
+                    path,
+                    size_bytes,
+                    sha256,
+                    content_type,
+                    _temp_guard: None,
+                }));
+                return;
+            }
+        }
+    }
+
+    let cache_dir = state.config.spool_dir.join("cache");
+    if let Err(e) = tokio::fs::create_dir_all(&cache_dir).await {
+        let _ = tx.send(InFlightState::Failed(format!(
+            "failed to create cache dir: {e}"
+        )));
+        return;
+    }
+
+    let part_path = cache_dir.join(format!(".rt-{}.part", Uuid::new_v4()));
+    let mut part_guard = TempBlobGuard::new(part_path.clone());
+    let dl = match download_r2_to_file_with_resume(
+        &state.r2_http,
+        &req.url,
+        &part_path,
+        DEFAULT_R2_GET_MAX_ATTEMPTS,
+        state.config.r2_get_initial_backoff,
+        DEFAULT_R2_GET_MAX_BACKOFF,
+    )
+    .await
+    {
+        Ok(dl) => dl,
+        Err(e) => {
+            warn!(key = %key, error = %e, "daemon single-flight read-through WAN fetch failed");
+            let _ = tx.send(InFlightState::Failed(e.to_string()));
+            return;
+        }
+    };
+
+    if let Some(ref exp) = req.expected_sha256 {
+        if !exp.eq_ignore_ascii_case(&dl.sha256) {
+            let msg = format!(
+                "read-through SHA-256 mismatch: expected {exp}, got {}",
+                dl.sha256
+            );
+            warn!(key = %key, error = %msg);
+            let _ = tx.send(InFlightState::Failed(msg));
+            return;
+        }
+    }
+
+    let content_type = dl
+        .content_type
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+
+    if state.config.local_cache_max_bytes > 0 && dl.size_bytes <= state.config.local_cache_max_bytes
+    {
+        let cached_path = cache_dir.join(format!("{}.blob", Uuid::new_v4()));
+        if let Err(e) = tokio::fs::rename(&part_path, &cached_path).await {
+            let _ = tx.send(InFlightState::Failed(format!(
+                "failed to commit read-through cache blob: {e}"
+            )));
+            return;
+        }
+        part_guard.disarm();
+        let evicted = {
+            let mut cache = state.local_cache.write().await;
+            cache.insert(
+                key.clone(),
+                cached_path.clone(),
+                dl.size_bytes,
+                dl.sha256.clone(),
+                content_type.clone(),
+                state.config.local_cache_max_bytes,
+                state.config.local_cache_ttl,
+            )
+        };
+        for path in evicted {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+        persist_cache_index(&cache_dir, &state.local_cache, &state.cache_index_lock).await;
+        info!(
+            key = %key,
+            bytes = dl.size_bytes,
+            "daemon single-flight read-through cached WAN artifact locally"
+        );
+        let _ = tx.send(InFlightState::Ready(InFlightResult {
+            path: cached_path,
+            size_bytes: dl.size_bytes,
+            sha256: dl.sha256,
+            content_type,
+            _temp_guard: None,
+        }));
+    } else {
+        let _ = tx.send(InFlightState::Ready(InFlightResult {
+            path: part_path,
+            size_bytes: dl.size_bytes,
+            sha256: dl.sha256,
+            content_type,
+            _temp_guard: Some(Arc::new(part_guard)),
+        }));
+    }
+}
+
+async fn handle_daemon_read_through(
+    State(state): State<DaemonState>,
+    AxumPath(raw_key): AxumPath<String>,
+    Json(req): Json<ReadThroughRequest>,
+) -> Response {
+    let key = match validate_artifact_key(&raw_key) {
+        Ok(k) => k,
+        Err(e) => return daemon_error_response(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    if !req.url.starts_with("http://") && !req.url.starts_with("https://") {
+        return daemon_error_response(
+            StatusCode::BAD_REQUEST,
+            "read-through url must use http:// or https://",
+        );
+    }
+
+    // 1. Fast path: already present in local spool or LRU cache with matching digest.
+    if let Some((file, size_bytes, sha256, content_type)) = state.open_local_blob(&key).await {
+        let sha_matches = req
+            .expected_sha256
+            .as_deref()
+            .map(|exp| exp.eq_ignore_ascii_case(&sha256))
+            .unwrap_or(true);
+        if sha_matches {
+            return serve_local_file_response(
+                file,
+                size_bytes,
+                sha256,
+                content_type,
+                None,
+                state.metrics.clone(),
+            )
+            .await;
+        }
+    }
+
+    // 2. Single-flight coalescing: join an existing WAN download or become the leader.
+    let (mut rx, leader_tx) = {
+        let mut map = state
+            .in_flight_fetches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&key) {
+            (existing.tx.subscribe(), None)
+        } else {
+            let (tx, rx) = watch::channel(InFlightState::Pending);
+            map.insert(key.clone(), Arc::new(InFlightDownload { tx: tx.clone() }));
+            (rx, Some(tx))
+        }
+    };
+
+    if let Some(tx) = leader_tx {
+        let leader_state = state.clone();
+        let leader_key = key.clone();
+        let leader_req = req.clone();
+        tokio::spawn(async move {
+            run_read_through_leader(leader_state, leader_key, leader_req, tx).await;
+        });
+    }
+
+    if rx
+        .wait_for(|s| !matches!(s, InFlightState::Pending))
+        .await
+        .is_err()
+    {
+        return daemon_error_response(StatusCode::BAD_GATEWAY, "read-through task terminated");
+    }
+
+    let result = rx.borrow().clone();
+    match result {
+        InFlightState::Ready(res) => {
+            if let Some(ref exp) = req.expected_sha256 {
+                if !exp.eq_ignore_ascii_case(&res.sha256) {
+                    return daemon_error_response(
+                        StatusCode::BAD_GATEWAY,
+                        format!(
+                            "read-through SHA-256 mismatch: expected {exp}, got {}",
+                            res.sha256
+                        ),
+                    );
+                }
+            }
+            let file = match File::open(&res.path).await {
+                Ok(f) => f,
+                Err(e) => {
+                    return daemon_error_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!("cached read-through blob unavailable: {e}"),
+                    );
+                }
+            };
+            // Once `File::open` succeeds, the OS fd keeps the bytes alive even if unlinked.
+            let _keep_temp_open = res._temp_guard;
+            let mut resp_headers = HeaderMap::new();
+            if let Ok(v) = HeaderValue::from_str(&res.content_type) {
+                resp_headers.insert(header::CONTENT_TYPE, v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&res.size_bytes.to_string()) {
+                resp_headers.insert(header::CONTENT_LENGTH, v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&res.sha256) {
+                resp_headers.insert("x-artifact-sha256", v);
+            }
+            resp_headers.insert("x-artifact-mode", HeaderValue::from_static("read-through"));
+            let metrics = state.metrics.clone();
+            let stream = ReaderStream::with_capacity(file, 64 * 1024).inspect(move |chunk_res| {
+                if let Ok(chunk) = chunk_res {
+                    metrics
+                        .local_cache_bytes_served
+                        .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                }
+            });
+            (StatusCode::OK, resp_headers, Body::from_stream(stream)).into_response()
+        }
+        InFlightState::Failed(msg) => daemon_error_response(StatusCode::BAD_GATEWAY, msg),
+        InFlightState::Pending => daemon_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unexpected pending state",
+        ),
+    }
 }
 
 async fn handle_daemon_status(

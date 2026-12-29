@@ -1,5 +1,5 @@
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::{Read, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
@@ -9,12 +9,12 @@ use forge_artifacts_core::{
     DeletePrefixResponse, JanitorReport, LeaseResponse, SweepRequest, UploadCompleteResponse,
 };
 use futures::StreamExt;
-use reqwest::{Client, StatusCode};
+use reqwest::{header, Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::fs::{File, OpenOptions};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -22,7 +22,7 @@ use uuid::Uuid;
 use crate::chunked::{
     upload_file_with_mode, ChunkedUploadOptions, ChunkedUploadRequest, UploadOutcome,
 };
-use crate::daemon::{HandoffResponse, JobRecord, JobStatus, UploadPriority};
+use crate::daemon::{HandoffResponse, JobRecord, JobStatus, ReadThroughRequest, UploadPriority};
 
 const TAR_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -46,6 +46,18 @@ pub const DEFAULT_R2_GET_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 
 /// Default maximum exponential backoff delay for presigned R2 GET retries (`4s`).
 pub const DEFAULT_R2_GET_MAX_BACKOFF: Duration = Duration::from_secs(4);
+
+/// Default per-read socket stall timeout on HTTP/R2/local streams.
+pub const DEFAULT_HTTP_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default TCP keepalive probe interval on HTTP/R2/local sockets.
+pub const DEFAULT_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+
+/// Default response-header timeout when probing the local runner daemon (`GET /v1/local/{key}`).
+pub const DEFAULT_LOCAL_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Default per-request timeout for control-plane requests (`acquire_lease`, `head_sha256`).
+pub const DEFAULT_CONTROL_PLANE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// File extensions that are already compressed and should be bypassed by `CompressionMode::Auto`.
 const COMPRESSED_EXTENSIONS: &[&str] = &[
@@ -315,42 +327,86 @@ enum StreamExtractOutcome {
     NetworkDrop(String),
 }
 
+enum LocalDaemonProbe {
+    Hit {
+        resp: reqwest::Response,
+        header_sha: Option<String>,
+    },
+    Miss,
+    Unreachable,
+}
+
+fn build_artifact_http_clients(
+    read_timeout: Duration,
+    local_probe_timeout: Duration,
+) -> Result<(Client, Client, Client, Client), ClientError> {
+    let http = Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(read_timeout)
+        .tcp_keepalive(DEFAULT_TCP_KEEPALIVE)
+        .timeout(Duration::from_secs(1800))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| ClientError::Http(e.to_string()))?;
+    let r2_http = Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(read_timeout)
+        .tcp_keepalive(DEFAULT_TCP_KEEPALIVE)
+        .timeout(Duration::from_secs(1800))
+        .build()
+        .map_err(|e| ClientError::Http(e.to_string()))?;
+    let local_http = Client::builder()
+        .connect_timeout(Duration::from_millis(500).min(local_probe_timeout))
+        .read_timeout(read_timeout)
+        .tcp_keepalive(DEFAULT_TCP_KEEPALIVE)
+        .timeout(Duration::from_secs(600))
+        .build()
+        .map_err(|e| ClientError::Http(e.to_string()))?;
+    // Dedicated local daemon read-through client: fast 500ms connect + TCP keepalive, no short
+    // header read_timeout because the daemon may spend >30s fetching a large WAN artifact once
+    // on behalf of all local shards (the daemon's own `r2_http` enforces per-chunk read_timeout).
+    let daemon_wait_http = Client::builder()
+        .connect_timeout(Duration::from_millis(500))
+        .tcp_keepalive(DEFAULT_TCP_KEEPALIVE)
+        .timeout(Duration::from_secs(1800))
+        .build()
+        .map_err(|e| ClientError::Http(e.to_string()))?;
+    Ok((http, r2_http, local_http, daemon_wait_http))
+}
+
 pub struct ArtifactClient {
     base_url: String,
     token: Option<String>,
     http: Client,
     /// Separate client that does NOT send our Bearer token when following presigned R2 URLs!
     r2_http: Client,
-    /// Fast-fail client (500ms connect timeout) for probing local runner daemon / LAN peer cache.
+    /// Fast-fail client for probing local runner daemon / LAN peer cache.
     local_http: Client,
+    /// Local daemon read-through client for coalesced WAN fetches.
+    daemon_wait_http: Client,
+    read_timeout: Duration,
+    local_probe_timeout: Duration,
+    control_plane_timeout: Duration,
     chunk_upload_opts: ChunkedUploadOptions,
     r2_get_initial_backoff: Duration,
 }
 
 impl ArtifactClient {
     pub fn new(base_url: impl Into<String>, token: Option<String>) -> Result<Self, ClientError> {
-        let http = Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(1800))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| ClientError::Http(e.to_string()))?;
-        let r2_http = Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(1800))
-            .build()
-            .map_err(|e| ClientError::Http(e.to_string()))?;
-        let local_http = Client::builder()
-            .connect_timeout(Duration::from_millis(500))
-            .timeout(Duration::from_secs(600))
-            .build()
-            .map_err(|e| ClientError::Http(e.to_string()))?;
+        let read_timeout = DEFAULT_HTTP_READ_TIMEOUT;
+        let local_probe_timeout = DEFAULT_LOCAL_PROBE_TIMEOUT;
+        let (http, r2_http, local_http, daemon_wait_http) =
+            build_artifact_http_clients(read_timeout, local_probe_timeout)?;
         Ok(Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             token,
             http,
             r2_http,
             local_http,
+            daemon_wait_http,
+            read_timeout,
+            local_probe_timeout,
+            control_plane_timeout: DEFAULT_CONTROL_PLANE_TIMEOUT,
             chunk_upload_opts: ChunkedUploadOptions::default(),
             r2_get_initial_backoff: DEFAULT_R2_GET_INITIAL_BACKOFF,
         })
@@ -358,6 +414,31 @@ impl ArtifactClient {
 
     pub fn with_chunk_upload_options(mut self, opts: ChunkedUploadOptions) -> Self {
         self.chunk_upload_opts = opts;
+        self
+    }
+
+    /// Override the per-read socket stall timeout on `http`, `r2_http`, and `local_http`
+    /// (useful for deterministic stall/timeout tests while preserving 30s in production).
+    pub fn with_read_timeout(mut self, read_timeout: Duration) -> Result<Self, ClientError> {
+        let (http, r2_http, local_http, daemon_wait_http) =
+            build_artifact_http_clients(read_timeout, self.local_probe_timeout)?;
+        self.http = http;
+        self.r2_http = r2_http;
+        self.local_http = local_http;
+        self.daemon_wait_http = daemon_wait_http;
+        self.read_timeout = read_timeout;
+        Ok(self)
+    }
+
+    /// Override the response-header timeout for probing the local daemon (`GET /v1/local/{key}`).
+    pub fn with_local_probe_timeout(mut self, timeout: Duration) -> Self {
+        self.local_probe_timeout = timeout;
+        self
+    }
+
+    /// Override the per-request timeout for control-plane calls (`acquire_lease`, `head_sha256`).
+    pub fn with_control_plane_timeout(mut self, timeout: Duration) -> Self {
+        self.control_plane_timeout = timeout;
         self
     }
 
@@ -873,40 +954,108 @@ impl ArtifactClient {
         unreachable!("loop returns on final attempt")
     }
 
-    /// Probe local daemon / peer LAN cache (`GET {daemon_url}/v1/local/{key}`) with a 500ms connect timeout.
-    async fn probe_local_daemon(
-        &self,
-        daemon_url: &str,
-        key: &str,
-    ) -> Option<(reqwest::Response, Option<String>)> {
+    /// Probe local daemon / peer LAN cache (`GET {daemon_url}/v1/local/{key}`) with a tight
+    /// connect + response-header timeout (`local_probe_timeout`, default 2s).
+    async fn probe_local_daemon(&self, daemon_url: &str, key: &str) -> LocalDaemonProbe {
         let endpoint = format!(
             "{}/v1/local/{}",
             daemon_url.trim_end_matches('/'),
             key.trim_start_matches('/')
         );
-        match self.local_http.get(&endpoint).send().await {
-            Ok(resp) if resp.status() == StatusCode::OK => {
+        match tokio::time::timeout(
+            self.local_probe_timeout,
+            self.local_http.get(&endpoint).send(),
+        )
+        .await
+        {
+            Ok(Ok(resp)) if resp.status() == StatusCode::OK => {
                 let header_sha = resp
                     .headers()
                     .get("x-artifact-sha256")
                     .and_then(|v| v.to_str().ok())
                     .map(|s| s.to_string());
                 info!(key, endpoint = %endpoint, "hit local/LAN daemon artifact cache");
+                LocalDaemonProbe::Hit { resp, header_sha }
+            }
+            Ok(Ok(resp)) => {
+                debug!(
+                    key,
+                    status = resp.status().as_u16(),
+                    "local/LAN daemon cache miss; falling through to WAN"
+                );
+                LocalDaemonProbe::Miss
+            }
+            Ok(Err(e)) => {
+                debug!(
+                    key,
+                    error = %e,
+                    "local/LAN daemon unreachable; falling through to WAN"
+                );
+                LocalDaemonProbe::Unreachable
+            }
+            Err(_) => {
+                warn!(
+                    key,
+                    endpoint = %endpoint,
+                    timeout_ms = self.local_probe_timeout.as_millis() as u64,
+                    "local/LAN daemon probe timed out; falling through to WAN"
+                );
+                LocalDaemonProbe::Unreachable
+            }
+        }
+    }
+
+    /// Ask the local runner daemon to perform a single-flight read-through fetch-and-cache
+    /// (`POST {daemon_url}/v1/read-through/{key}`) for a presigned R2 URL so concurrent shards
+    /// on the same host share a single WAN download. Falls back cleanly (`None`) if the daemon
+    /// is an older version without the endpoint (`404`/`405`), unreachable, or fails.
+    async fn try_daemon_read_through(
+        &self,
+        daemon_url: &str,
+        key: &str,
+        r2_url: &str,
+        expected_sha256: Option<&str>,
+        expected_size: Option<u64>,
+    ) -> Option<(reqwest::Response, Option<String>)> {
+        let endpoint = format!(
+            "{}/v1/read-through/{}",
+            daemon_url.trim_end_matches('/'),
+            key.trim_start_matches('/')
+        );
+        let body = ReadThroughRequest {
+            url: r2_url.to_string(),
+            expected_sha256: expected_sha256.map(str::to_string),
+            expected_size,
+        };
+        match self
+            .daemon_wait_http
+            .post(&endpoint)
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status() == StatusCode::OK => {
+                let header_sha = resp
+                    .headers()
+                    .get("x-artifact-sha256")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string());
+                info!(key, endpoint = %endpoint, "served RedirectR2 via daemon single-flight read-through");
                 Some((resp, header_sha))
             }
             Ok(resp) => {
                 debug!(
                     key,
                     status = resp.status().as_u16(),
-                    "local/LAN daemon cache miss; falling through to WAN"
+                    "daemon read-through unavailable or failed; falling back to direct R2 download"
                 );
                 None
             }
             Err(e) => {
-                debug!(
+                warn!(
                     key,
                     error = %e,
-                    "local/LAN daemon unreachable; falling through to WAN"
+                    "daemon read-through request failed; falling back to direct R2 download"
                 );
                 None
             }
@@ -926,7 +1075,10 @@ impl ArtifactClient {
         let direct_r2_deadline = start + wait_for_registration.max(DIRECT_R2_READY_MIN_WAIT);
 
         loop {
-            let mut req = self.http.post(&lease_url);
+            let mut req = self
+                .http
+                .post(&lease_url)
+                .timeout(self.control_plane_timeout);
             if let Some(ref tok) = self.token {
                 req = req.bearer_auth(tok);
             }
@@ -999,27 +1151,36 @@ impl ArtifactClient {
         let mut part_guard = TempFileGuard::new(make_fetch_part_path(dest_path));
 
         // 1. Local / peer LAN cache fast-path.
-        if let Some(durl) = opts.daemon_url.as_deref().filter(|s| !s.trim().is_empty()) {
-            if let Some((resp, header_sha)) = self.probe_local_daemon(durl, key).await {
-                let (written, actual_sha) = write_response_to_file(resp, part_guard.path()).await?;
-                let verify_target = opts.expected_sha256.or(header_sha);
-                if let Some(exp) = verify_target {
-                    if exp != actual_sha {
-                        return Err(ClientError::DigestMismatch {
-                            expected: exp,
-                            actual: actual_sha,
-                        });
+        let daemon_url = opts.daemon_url.as_deref().filter(|s| !s.trim().is_empty());
+        let mut daemon_reachable = false;
+        if let Some(durl) = daemon_url {
+            match self.probe_local_daemon(durl, key).await {
+                LocalDaemonProbe::Hit { resp, header_sha } => {
+                    let (written, actual_sha) =
+                        write_response_to_file(resp, part_guard.path()).await?;
+                    let verify_target = opts.expected_sha256.or(header_sha);
+                    if let Some(exp) = verify_target {
+                        if exp != actual_sha {
+                            return Err(ClientError::DigestMismatch {
+                                expected: exp,
+                                actual: actual_sha,
+                            });
+                        }
                     }
+                    tokio::fs::rename(part_guard.path(), dest_path).await?;
+                    part_guard.disarm();
+                    return Ok(FetchResult {
+                        key: key.to_string(),
+                        mode: "local_lan".to_string(),
+                        size_bytes: written,
+                        sha256: actual_sha,
+                        output_path: dest_path.to_path_buf(),
+                    });
                 }
-                tokio::fs::rename(part_guard.path(), dest_path).await?;
-                part_guard.disarm();
-                return Ok(FetchResult {
-                    key: key.to_string(),
-                    mode: "local_lan".to_string(),
-                    size_bytes: written,
-                    sha256: actual_sha,
-                    output_path: dest_path.to_path_buf(),
-                });
+                LocalDaemonProbe::Miss => {
+                    daemon_reachable = true;
+                }
+                LocalDaemonProbe::Unreachable => {}
             }
         }
 
@@ -1027,12 +1188,50 @@ impl ArtifactClient {
         let lease = self.acquire_lease(key, opts.wait_for_registration).await?;
 
         let (mode, expected_sha, total_written, actual_sha) = match lease {
-            LeaseResponse::RedirectR2 { url, sha256, .. } => {
-                info!(key, "fetching artifact directly from presigned R2 URL");
-                let (written, got_sha) = self
-                    .download_url_to_file(&url, part_guard.path(), false)
-                    .await?;
-                ("r2_direct".to_string(), sha256, written, got_sha)
+            LeaseResponse::RedirectR2 {
+                url,
+                size_bytes,
+                sha256,
+                ..
+            } => {
+                let verify_hint = opts.expected_sha256.as_deref().or(sha256.as_deref());
+                let read_through = if daemon_reachable {
+                    if let Some(durl) = daemon_url {
+                        self.try_daemon_read_through(durl, key, &url, verify_hint, Some(size_bytes))
+                            .await
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((resp, header_sha)) = read_through {
+                    match write_response_to_file(resp, part_guard.path()).await {
+                        Ok((written, got_sha)) => (
+                            "r2_direct".to_string(),
+                            sha256.or(header_sha),
+                            written,
+                            got_sha,
+                        ),
+                        Err(err) => {
+                            warn!(
+                                key,
+                                error = %err,
+                                "daemon read-through stream interrupted; falling back to direct R2"
+                            );
+                            let (written, got_sha) = self
+                                .download_url_to_file(&url, part_guard.path(), false)
+                                .await?;
+                            ("r2_direct".to_string(), sha256, written, got_sha)
+                        }
+                    }
+                } else {
+                    info!(key, "fetching artifact directly from presigned R2 URL");
+                    let (written, got_sha) = self
+                        .download_url_to_file(&url, part_guard.path(), false)
+                        .await?;
+                    ("r2_direct".to_string(), sha256, written, got_sha)
+                }
             }
             LeaseResponse::StreamLease {
                 stream_url, sha256, ..
@@ -1099,26 +1298,78 @@ impl ArtifactClient {
         opts: FetchOptions,
     ) -> Result<FetchResult, ClientError> {
         // 1. Local / peer LAN cache fast-path with streaming extract!
-        if let Some(durl) = opts.daemon_url.as_deref().filter(|s| !s.trim().is_empty()) {
-            if let Some((resp, header_sha)) = self.probe_local_daemon(durl, key).await {
-                let expected = opts.expected_sha256.clone().or(header_sha);
-                let (written, actual_sha) = self
-                    .stream_response_extract_verified(resp, dest_dir, expected)
-                    .await?;
-                return Ok(FetchResult {
-                    key: key.to_string(),
-                    mode: "local_lan".to_string(),
-                    size_bytes: written,
-                    sha256: actual_sha,
-                    output_path: dest_dir.to_path_buf(),
-                });
+        let daemon_url = opts.daemon_url.as_deref().filter(|s| !s.trim().is_empty());
+        let mut daemon_reachable = false;
+        if let Some(durl) = daemon_url {
+            match self.probe_local_daemon(durl, key).await {
+                LocalDaemonProbe::Hit { resp, header_sha } => {
+                    let expected = opts.expected_sha256.clone().or(header_sha);
+                    let (written, actual_sha) = self
+                        .stream_response_extract_verified(resp, dest_dir, expected)
+                        .await?;
+                    return Ok(FetchResult {
+                        key: key.to_string(),
+                        mode: "local_lan".to_string(),
+                        size_bytes: written,
+                        sha256: actual_sha,
+                        output_path: dest_dir.to_path_buf(),
+                    });
+                }
+                LocalDaemonProbe::Miss => {
+                    daemon_reachable = true;
+                }
+                LocalDaemonProbe::Unreachable => {}
             }
         }
 
         // 2. WAN lease protocol (`r2_direct` or `stream_lease`).
         let lease = self.acquire_lease(key, opts.wait_for_registration).await?;
         match lease {
-            LeaseResponse::RedirectR2 { url, sha256, .. } => {
+            LeaseResponse::RedirectR2 {
+                url,
+                size_bytes,
+                sha256,
+                ..
+            } => {
+                let expected = opts.expected_sha256.or(sha256);
+                if daemon_reachable {
+                    if let Some(durl) = daemon_url {
+                        if let Some((resp, header_sha)) = self
+                            .try_daemon_read_through(
+                                durl,
+                                key,
+                                &url,
+                                expected.as_deref(),
+                                Some(size_bytes),
+                            )
+                            .await
+                        {
+                            let verify = expected.clone().or(header_sha);
+                            match self
+                                .stream_response_extract_verified(resp, dest_dir, verify)
+                                .await
+                            {
+                                Ok((written, actual_sha)) => {
+                                    return Ok(FetchResult {
+                                        key: key.to_string(),
+                                        mode: "r2_direct".to_string(),
+                                        size_bytes: written,
+                                        sha256: actual_sha,
+                                        output_path: dest_dir.to_path_buf(),
+                                    });
+                                }
+                                Err(ClientError::Http(err_msg)) => {
+                                    warn!(
+                                        key,
+                                        error = %err_msg,
+                                        "daemon read-through extract interrupted; falling back to direct R2"
+                                    );
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        }
+                    }
+                }
                 info!(
                     key,
                     "streaming extract directly from presigned R2 URL (zero temp tar)"
@@ -1126,17 +1377,44 @@ impl ArtifactClient {
                 let resp = self
                     .r2_get_with_retry(&url, DEFAULT_R2_GET_MAX_ATTEMPTS)
                     .await?;
-                let expected = opts.expected_sha256.or(sha256);
-                let (written, actual_sha) = self
-                    .stream_response_extract_verified(resp, dest_dir, expected)
-                    .await?;
-                Ok(FetchResult {
-                    key: key.to_string(),
-                    mode: "r2_direct".to_string(),
-                    size_bytes: written,
-                    sha256: actual_sha,
-                    output_path: dest_dir.to_path_buf(),
-                })
+                let mut staging_guard = create_sibling_staging_dir(dest_dir)?;
+                match stream_response_into_staging(resp, staging_guard.path()).await? {
+                    StreamExtractOutcome::Complete {
+                        size_bytes: written,
+                        sha256: actual_sha,
+                    } => {
+                        if let Some(exp) = expected {
+                            if exp != actual_sha {
+                                return Err(ClientError::DigestMismatch {
+                                    expected: exp,
+                                    actual: actual_sha,
+                                });
+                            }
+                        }
+                        promote_staging_dir(staging_guard.path(), dest_dir)?;
+                        staging_guard.disarm();
+                        Ok(FetchResult {
+                            key: key.to_string(),
+                            mode: "r2_direct".to_string(),
+                            size_bytes: written,
+                            sha256: actual_sha,
+                            output_path: dest_dir.to_path_buf(),
+                        })
+                    }
+                    StreamExtractOutcome::NetworkDrop(err_msg) => {
+                        drop(staging_guard);
+                        if opts.max_stream_retries == 0 {
+                            return Err(ClientError::Http(err_msg));
+                        }
+                        warn!(
+                            key,
+                            error = %err_msg,
+                            "RedirectR2 stream dropped mid-extract; falling back to Range-resumable temp file"
+                        );
+                        self.fallback_r2_extract_via_temp_file(key, &url, dest_dir, expected)
+                            .await
+                    }
+                }
             }
             LeaseResponse::StreamLease {
                 stream_url, sha256, ..
@@ -1338,13 +1616,52 @@ impl ArtifactClient {
         })
     }
 
+    async fn fallback_r2_extract_via_temp_file(
+        &self,
+        key: &str,
+        r2_url: &str,
+        dest_dir: &Path,
+        expected_sha256: Option<String>,
+    ) -> Result<FetchResult, ClientError> {
+        let tmp_tar = TempFileGuard::new(
+            std::env::temp_dir().join(format!("forge-artifact-r2-resume-{}.tar", Uuid::new_v4())),
+        );
+        let (written, actual_sha) = self
+            .download_url_to_file(r2_url, tmp_tar.path(), false)
+            .await?;
+        if let Some(exp) = expected_sha256 {
+            if exp != actual_sha {
+                return Err(ClientError::DigestMismatch {
+                    expected: exp,
+                    actual: actual_sha,
+                });
+            }
+        }
+        let tar_path = tmp_tar.path().to_path_buf();
+        let dest = dest_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || extract_tar_atomic(&tar_path, &dest))
+            .await
+            .map_err(|e| {
+                ClientError::Io(std::io::Error::other(format!(
+                    "extract task join error: {e}"
+                )))
+            })??;
+        Ok(FetchResult {
+            key: key.to_string(),
+            mode: "r2_direct".to_string(),
+            size_bytes: written,
+            sha256: actual_sha,
+            output_path: dest_dir.to_path_buf(),
+        })
+    }
+
     async fn head_sha256(&self, key: &str) -> Option<String> {
         let url = format!(
             "{}/v1/artifacts/{}",
             self.base_url,
             key.trim_start_matches('/')
         );
-        let mut req = self.http.head(&url);
+        let mut req = self.http.head(&url).timeout(self.control_plane_timeout);
         if let Some(ref tok) = self.token {
             req = req.bearer_auth(tok);
         }
@@ -1361,7 +1678,7 @@ impl ArtifactClient {
         part_path: &Path,
         use_auth: bool,
     ) -> Result<(u64, String), ClientError> {
-        let resp = if use_auth {
+        if use_auth {
             let mut req = self.http.get(url);
             if let Some(ref tok) = self.token {
                 req = req.bearer_auth(tok);
@@ -1378,12 +1695,18 @@ impl ArtifactClient {
                     body,
                 });
             }
-            resp
-        } else {
-            self.r2_get_with_retry(url, DEFAULT_R2_GET_MAX_ATTEMPTS)
-                .await?
-        };
-        write_response_to_file(resp, part_path).await
+            return write_response_to_file(resp, part_path).await;
+        }
+        let dl = download_r2_to_file_with_resume(
+            &self.r2_http,
+            url,
+            part_path,
+            DEFAULT_R2_GET_MAX_ATTEMPTS,
+            self.r2_get_initial_backoff,
+            DEFAULT_R2_GET_MAX_BACKOFF,
+        )
+        .await?;
+        Ok((dl.size_bytes, dl.sha256))
     }
 
     async fn download_stream_with_resume(
@@ -1548,6 +1871,317 @@ fn is_retryable_r2_get_status(status: StatusCode) -> bool {
             | StatusCode::SERVICE_UNAVAILABLE
             | StatusCode::GATEWAY_TIMEOUT
     )
+}
+
+pub(crate) struct R2ResumeDownloadResult {
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub content_type: Option<String>,
+}
+
+/// Parse an HTTP `Content-Range` header (`bytes start-end/total` or `bytes */total`).
+fn parse_content_range_header(raw: &str) -> Option<(Option<u64>, Option<u64>)> {
+    let rest = raw.trim().strip_prefix("bytes ")?.trim();
+    let (range_part, total_part) = rest.split_once('/')?;
+    let total = if total_part.trim() == "*" {
+        None
+    } else {
+        Some(total_part.trim().parse::<u64>().ok()?)
+    };
+    if range_part.trim() == "*" {
+        return Some((None, total));
+    }
+    let (start_s, _end_s) = range_part.split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    Some((Some(start), total))
+}
+
+async fn reset_resume_file(
+    file: &mut File,
+    offset: &mut u64,
+    hasher: &mut Sha256,
+) -> std::io::Result<()> {
+    file.seek(SeekFrom::Start(0)).await?;
+    file.set_len(0).await?;
+    *offset = 0;
+    *hasher = Sha256::new();
+    Ok(())
+}
+
+async fn stream_body_into_resume_file(
+    resp: reqwest::Response,
+    file: &mut File,
+    hasher: &mut Sha256,
+    offset: &mut u64,
+) -> Result<Option<String>, std::io::Error> {
+    let mut stream = resp.bytes_stream();
+    let mut stream_err = None;
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(chunk) => {
+                if chunk.is_empty() {
+                    continue;
+                }
+                file.write_all(&chunk).await?;
+                hasher.update(&chunk);
+                *offset = offset.saturating_add(chunk.len() as u64);
+            }
+            Err(err) => {
+                stream_err = Some(err.to_string());
+                break;
+            }
+        }
+    }
+    file.flush().await?;
+    Ok(stream_err)
+}
+
+enum RangeHeaderAction {
+    ContinueStream,
+    RestartFromZero { reason: String },
+}
+
+fn validate_partial_response_headers(
+    offset: u64,
+    expected_etag: &Option<String>,
+    resp_etag: &Option<String>,
+    expected_total_len: &mut Option<u64>,
+    content_range: Option<(Option<u64>, Option<u64>)>,
+) -> RangeHeaderAction {
+    if let (Some(prev), Some(cur)) = (expected_etag.as_deref(), resp_etag.as_deref()) {
+        if prev != cur {
+            return RangeHeaderAction::RestartFromZero {
+                reason: format!("ETag changed during Range resume ({prev} != {cur})"),
+            };
+        }
+    }
+    if let Some((start_opt, total_opt)) = content_range {
+        if start_opt != Some(offset) {
+            return RangeHeaderAction::RestartFromZero {
+                reason: format!("Content-Range start {start_opt:?} did not match offset {offset}"),
+            };
+        }
+        if let Some(total) = total_opt {
+            if let Some(prev_total) = *expected_total_len {
+                if prev_total != total {
+                    return RangeHeaderAction::RestartFromZero {
+                        reason: format!("Content-Range total changed ({prev_total} != {total})"),
+                    };
+                }
+            } else {
+                *expected_total_len = Some(total);
+            }
+        }
+    }
+    RangeHeaderAction::ContinueStream
+}
+
+/// Download a presigned R2 URL to `part_path` with bounded HTTP `Range: bytes=<N>-` resume
+/// on mid-stream read timeouts, socket drops, or transient `429`/`5xx` errors.
+///
+/// Validates `206 Partial Content` (`Content-Range` start + matching `ETag` if present),
+/// restarts cleanly from offset 0 if the origin returns `200 OK` or changes `ETag`, and
+/// returns the full streaming SHA-256 digest of the completed file.
+pub(crate) async fn download_r2_to_file_with_resume(
+    client: &Client,
+    url: &str,
+    part_path: &Path,
+    max_retries: usize,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+) -> Result<R2ResumeDownloadResult, ClientError> {
+    let cap = max_backoff.max(initial_backoff);
+    let mut backoff = initial_backoff;
+    let mut retries = 0usize;
+    let mut offset = 0u64;
+    let mut expected_total_len: Option<u64> = None;
+    let mut expected_etag: Option<String> = None;
+    let mut content_type: Option<String> = None;
+    let mut hasher = Sha256::new();
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(part_path)
+        .await?;
+
+    loop {
+        let mut req = client.get(url);
+        if offset > 0 {
+            req = req.header(header::RANGE, format!("bytes={offset}-"));
+        }
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(err) => {
+                if retries < max_retries {
+                    retries += 1;
+                    warn!(
+                        attempt = retries,
+                        max_retries,
+                        offset,
+                        error = %err,
+                        backoff_ms = backoff.as_millis() as u64,
+                        "presigned R2 GET transport error; retrying"
+                    );
+                    tokio::time::sleep(backoff).await;
+                    backoff = backoff.saturating_mul(2).min(cap);
+                    continue;
+                }
+                return Err(ClientError::Http(err.to_string()));
+            }
+        };
+
+        let status = resp.status();
+        let resp_etag = resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let resp_content_type = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let resp_content_range = resp
+            .headers()
+            .get(header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range_header);
+
+        if status == StatusCode::RANGE_NOT_SATISFIABLE && offset > 0 {
+            if resp_content_range.and_then(|(_, total)| total) == Some(offset) {
+                return Ok(R2ResumeDownloadResult {
+                    size_bytes: offset,
+                    sha256: hex::encode(hasher.finalize()),
+                    content_type,
+                });
+            }
+            if retries < max_retries {
+                retries += 1;
+                reset_resume_file(&mut file, &mut offset, &mut hasher).await?;
+                expected_etag = None;
+                expected_total_len = None;
+                tokio::time::sleep(backoff).await;
+                backoff = backoff.saturating_mul(2).min(cap);
+                continue;
+            }
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ClientError::ServerStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            if (is_retryable_r2_get_status(status)
+                || (status == StatusCode::PRECONDITION_FAILED && offset > 0))
+                && retries < max_retries
+            {
+                if status == StatusCode::PRECONDITION_FAILED {
+                    reset_resume_file(&mut file, &mut offset, &mut hasher).await?;
+                    expected_etag = None;
+                    expected_total_len = None;
+                }
+                retries += 1;
+                warn!(
+                    attempt = retries,
+                    max_retries,
+                    offset,
+                    status = status.as_u16(),
+                    backoff_ms = backoff.as_millis() as u64,
+                    "presigned R2 GET returned transient status; retrying"
+                );
+                tokio::time::sleep(backoff).await;
+                backoff = backoff.saturating_mul(2).min(cap);
+                continue;
+            }
+            return Err(ClientError::ServerStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+
+        if offset == 0 {
+            expected_etag = resp_etag;
+            content_type = resp_content_type;
+            expected_total_len = resp_content_range
+                .and_then(|(_, total)| total)
+                .or_else(|| resp.content_length());
+        } else if status == StatusCode::PARTIAL_CONTENT {
+            if let RangeHeaderAction::RestartFromZero { reason } = validate_partial_response_headers(
+                offset,
+                &expected_etag,
+                &resp_etag,
+                &mut expected_total_len,
+                resp_content_range,
+            ) {
+                if retries >= max_retries {
+                    return Err(ClientError::Http(reason));
+                }
+                retries += 1;
+                warn!(
+                    attempt = retries,
+                    max_retries,
+                    reason = %reason,
+                    "restarting R2 download from offset 0"
+                );
+                reset_resume_file(&mut file, &mut offset, &mut hasher).await?;
+                expected_etag = None;
+                expected_total_len = None;
+                tokio::time::sleep(backoff).await;
+                backoff = backoff.saturating_mul(2).min(cap);
+                continue;
+            }
+        } else if status == StatusCode::OK {
+            warn!(
+                offset,
+                "presigned R2 origin returned 200 OK for Range request; restarting cleanly from byte 0"
+            );
+            reset_resume_file(&mut file, &mut offset, &mut hasher).await?;
+            expected_etag = resp_etag;
+            content_type = resp_content_type.or(content_type);
+            expected_total_len = resp.content_length();
+        } else {
+            return Err(ClientError::ServerStatus {
+                status: status.as_u16(),
+                body: format!("unexpected HTTP {status} during Range resume"),
+            });
+        }
+
+        let mut stream_err =
+            stream_body_into_resume_file(resp, &mut file, &mut hasher, &mut offset).await?;
+        if stream_err.is_none() {
+            if let Some(total) = expected_total_len {
+                if offset < total {
+                    stream_err = Some(format!("premature EOF at {offset}/{total} bytes"));
+                }
+            }
+        }
+        if let Some(err_msg) = stream_err {
+            if retries >= max_retries {
+                return Err(ClientError::Http(err_msg));
+            }
+            retries += 1;
+            warn!(
+                attempt = retries,
+                max_retries,
+                offset,
+                error = %err_msg,
+                backoff_ms = backoff.as_millis() as u64,
+                "presigned R2 download interrupted mid-stream; retrying with Range resume"
+            );
+            tokio::time::sleep(backoff).await;
+            backoff = backoff.saturating_mul(2).min(cap);
+            continue;
+        }
+
+        return Ok(R2ResumeDownloadResult {
+            size_bytes: offset,
+            sha256: hex::encode(hasher.finalize()),
+            content_type,
+        });
+    }
 }
 
 async fn write_response_to_file(

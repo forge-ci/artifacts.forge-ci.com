@@ -2,6 +2,8 @@
 //! Never construct a pin from a job, HTTP request or the bytes being observed.
 //! No path or handle to a writable spool entry crosses this boundary.
 
+pub mod producer;
+
 use std::{io, sync::Arc};
 
 use serde::Deserialize;

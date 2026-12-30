@@ -27,6 +27,7 @@ fn scope() -> LayerScope {
         compat_key: "sample-v1".into(),
         size: STRIDE as u64 + 4,
         sha256: digest("ab02be9f60b3cbfd8ac8805a7afada3005d535c74f8dccc16bcdedb097dd1349"),
+        block_id: digest("44b4fe0344ba2c8b50e5c96151aa47bc8d55078b7fc15237dd098490940f9ef4"),
         signer: digest("21d21d7c019183e4fffcb3d132c1aa7603035c55d4bb8daf09a1707ee12db584"),
         attestation_v2_sha256: digest(
             "bf987c4f10cfb2e50706b3e71e202663f65acd4c8966b9c5bcdd6398bd00cb3a",
@@ -99,6 +100,7 @@ fn rejects_wrong_authority_and_malformed_layouts_before_touching_the_file() {
         |s: &mut LayerScope| s.branch = "other".into(),
         |s: &mut LayerScope| s.git_commit = "other".into(),
         |s: &mut LayerScope| s.compat_key = "other".into(),
+        |s: &mut LayerScope| s.block_id[0] ^= 1,
         |s: &mut LayerScope| s.signer[0] ^= 1,
         |s: &mut LayerScope| s.attestation_v2_sha256[0] ^= 1,
         |s: &mut LayerScope| s.size += 1,
@@ -117,7 +119,8 @@ fn rejects_wrong_authority_and_malformed_layouts_before_touching_the_file() {
         "/attestations/0/signature_hex",
     ] {
         let mut altered = block.clone();
-        *altered.pointer_mut(path).unwrap() = serde_json::json!("0".repeat(64));
+        let len = altered.pointer(path).unwrap().as_str().unwrap().len();
+        *altered.pointer_mut(path).unwrap() = serde_json::json!("0".repeat(len.max(1)));
         reject(&scope, &raw, &serde_json::to_vec(&altered).unwrap());
     }
     let mut altered = block.clone();
@@ -147,4 +150,12 @@ fn rejects_changed_truncated_extended_and_inconsistent_layer_data() {
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &[7; 32]);
     tag.copy_from_slice(ring::hmac::sign(&key, body).as_ref());
     reject(&bytes, &raw);
+    // Correct chunks with a signed whole-layer digest inconsistent with the bytes.
+    let mut scope = scope();
+    scope.sha256[0] ^= 1;
+    raw[48] ^= 1;
+    raw[16] ^= 1;
+    let (body, tag) = raw.split_at_mut(112);
+    tag.copy_from_slice(ring::hmac::sign(&key, body).as_ref());
+    assert!(bind_layer(&scope, &[7; 32], &raw, BLOCK, bytes.as_slice()).is_err());
 }

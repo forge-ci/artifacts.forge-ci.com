@@ -67,3 +67,31 @@ measurement with
 ```sh
 soldr cargo test -p forge-artifact --lib --features piece-observer observer_tests -- --include-ignored --nocapture
 ```
+
+### Verify a producer's full layer
+
+With the same feature enabled, a trusted supervisor can use
+`observer::producer::bind_layer` for steps 2–3 above. It verifies one
+immutable, fully encoded file against both the Forge cache FCM1 mirror
+manifest and the signed Soldr v1 block. It supports raw Soldr slices of
+that file, including a compressed file. Deltas are unsupported.
+
+* Build a `LayerScope` from independent approvals. Pin the exact repository,
+  branch, commit, compatibility key, artifact key, byte count, SHA-256,
+  Soldr block ID, Ed25519 signer and digest of already validated v2
+  evidence. Enforce repository ID, ref, event, run/attempt, fork policy,
+  expiry and access controls outside this library. The block's trust
+  tier is unsigned and cannot authorize a signer.
+* On a blocking worker, call
+  `bind_layer(&scope, mirror_key, fcm1_bytes, signed_block_json, file)`.
+  Use a private mirror key of at least 32 bytes specific to that trust
+  domain. FCM1 authenticates content without repository or key names.
+  Supply a finite file starting at offset zero and cap each metadata
+  input at 16 MiB. Keep all authority and key material outside jobs.
+* The helper checks the HMAC, exactly one block signature, header and
+  Merkle root. In one pass with a 64 KiB buffer it verifies both sets
+  of piece digests and both whole-file digests, allowing different
+  chunk sizes. Only then does it return a `VerifiedLayer` with the pin,
+  observer and receiver for step 4. This pass runs on the producer
+  before handoff. It does not register a daemon, persist a mapping,
+  issue evidence or enable a peer transfer.

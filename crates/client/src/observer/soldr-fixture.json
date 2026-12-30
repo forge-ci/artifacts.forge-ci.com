@@ -1,0 +1,51 @@
+{
+  "block_id": "44b4fe0344ba2c8b50e5c96151aa47bc8d55078b7fc15237dd098490940f9ef4",
+  "header": {
+    "schema_version": 1,
+    "parent_block_ids": [],
+    "compat_key": "sample-v1",
+    "repo": "forge-ci/sample",
+    "branch": "main",
+    "git_commit": "abc",
+    "git_tree_id": "",
+    "toolchain_hash": "",
+    "target_triple": "x86_64-unknown-linux-gnu",
+    "profile": "dev",
+    "build_dir_layout": "new_layout",
+    "lockfile_hash": "",
+    "feature_set": "",
+    "dylint_driver_abi": "",
+    "codegen_env": "",
+    "chunks_merkle_root": "4f650994cb4d8f911471400b7240454646e5f44680eaccfaec2f0c7e210a1250",
+    "tree_manifest_blake3": "ce4d3361df4e20e02bbbbf3683ec291b1315f8f54e650d132e8c3de92f9039ff"
+  },
+  "manifest": {
+    "chunk_size": 4194304,
+    "chunks": [
+      {
+        "index": 0,
+        "blake3": "f07d773396809ee18e28b44345f49c6e9a97bfd73ac7ba693ecd3dcd1616158d",
+        "raw_blake3": "f07d773396809ee18e28b44345f49c6e9a97bfd73ac7ba693ecd3dcd1616158d",
+        "raw_len": 4194304,
+        "wire_len": 4194304
+      },
+      {
+        "index": 1,
+        "blake3": "93b2ffd7e1094d79a3432972fa624c9ec04c24a89b0821baaa43759561d1ef7d",
+        "raw_blake3": "93b2ffd7e1094d79a3432972fa624c9ec04c24a89b0821baaa43759561d1ef7d",
+        "raw_len": 4,
+        "wire_len": 4
+      }
+    ]
+  },
+  "attestations": [
+    {
+      "block_id": "44b4fe0344ba2c8b50e5c96151aa47bc8d55078b7fc15237dd098490940f9ef4",
+      "attestation_v2_sha256": "bf987c4f10cfb2e50706b3e71e202663f65acd4c8966b9c5bcdd6398bd00cb3a",
+      "trust_tier": "developer_signed",
+      "key_id": "f5e359fac39b81d5",
+      "public_key_hex": "21d21d7c019183e4fffcb3d132c1aa7603035c55d4bb8daf09a1707ee12db584",
+      "signature_hex": "3b3b3d373c8547d6e51be91795a4191032ef73494e7236e00dbb1ed2f20d96952c9ebfa5fc0a8cb1372912ba909d47c5ebd3fd86d89a8839753dde9fc98eb102"
+    }
+  ]
+}

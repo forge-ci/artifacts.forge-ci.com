@@ -9,9 +9,10 @@ name = "forge-artifact"
 path = "src/main.rs"
 
 [features]
-piece-observer = ["dep:blake3"]
+piece-observer = ["dep:blake3", "dep:ring"]
 
 [dependencies]
+ring = { workspace = true, optional = true }
 blake3 = { version = "1.8", optional = true }
 axum.workspace = true
 bytes.workspace = true
@@ -36,6 +37,7 @@ uuid.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
+ring.workspace = true
 blake3 = "1.8"
 forge-artifacts-server = { path = "../server" }
 tempfile.workspace = true

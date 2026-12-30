@@ -196,3 +196,6 @@ impl Transfer {
         }
     }
 }
+
+#[cfg(test)]
+mod producer_tests;

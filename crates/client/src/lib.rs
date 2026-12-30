@@ -1,6 +1,8 @@
 pub mod chunked;
 pub mod client;
 pub mod daemon;
+#[cfg(any(test, feature = "piece-observer"))]
+pub mod observer;
 
 pub use chunked::{
     build_chunk_plan, upload_file_chunked, upload_file_with_mode, ChunkedUploadError,

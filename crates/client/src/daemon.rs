@@ -1020,6 +1020,8 @@ fn normalize_peer_urls(peer_url: Option<String>, peer_urls: Vec<String>) -> Vec<
 
 #[derive(Clone)]
 pub struct DaemonState {
+    #[cfg(any(test, feature = "piece-observer"))]
+    observer: Option<crate::observer::PieceObserver>,
     pub config: Arc<DaemonConfig>,
     pub http: Client,
     r2_http: Client,
@@ -1092,6 +1094,14 @@ struct StagedBlob {
 }
 
 impl DaemonState {
+    /// Install before cloning this state or constructing routers. Use only on
+    /// a supervisor-owned daemon dedicated to one repository trust domain.
+    #[cfg(any(test, feature = "piece-observer"))]
+    pub fn with_piece_observer(mut self, observer: crate::observer::PieceObserver) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
     pub async fn new(mut config: DaemonConfig) -> Result<Self, std::io::Error> {
         let normalized_peers = normalize_peer_urls(
             config.peer_url.take(),
@@ -1139,6 +1149,8 @@ impl DaemonState {
         });
 
         let state = Self {
+            #[cfg(any(test, feature = "piece-observer"))]
+            observer: None,
             config: config.clone(),
             http: http.clone(),
             r2_http,
@@ -1665,6 +1677,11 @@ impl DaemonState {
         let mut size_bytes = 0u64;
         let mut in_flight = InFlightBytesGuard::new(self.in_flight_bytes.clone());
 
+        #[cfg(any(test, feature = "piece-observer"))]
+        let mut observer = self
+            .observer
+            .as_ref()
+            .and_then(|o| o.stream(&key, declared_size));
         let frame_timeout = self.config.stream_handoff_frame_timeout;
         loop {
             let frame_res = match tokio::time::timeout(frame_timeout, body.frame()).await {
@@ -1719,6 +1736,10 @@ impl DaemonState {
                     ));
                 }
                 hasher.update(chunk);
+                #[cfg(any(test, feature = "piece-observer"))]
+                if let Some(transfer) = &mut observer {
+                    transfer.push(size_bytes, chunk);
+                }
                 size_bytes = size_bytes.saturating_add(chunk_len);
                 in_flight.add(chunk_len);
             }
@@ -2381,6 +2402,11 @@ async fn run_read_through_leader(
         DEFAULT_R2_GET_MAX_ATTEMPTS,
         state.config.r2_get_initial_backoff,
         DEFAULT_R2_GET_MAX_BACKOFF,
+        #[cfg(any(test, feature = "piece-observer"))]
+        state
+            .observer
+            .as_ref()
+            .and_then(|o| o.download(&key, req.expected_size, req.expected_sha256.as_deref())),
     )
     .await
     {

@@ -207,3 +207,127 @@ async fn truncated_upload_never_publishes_partial_cache_hit() {
         .flatten()
         .any(|f| f.path().extension().is_some_and(|ext| ext == "blob")));
 }
+
+#[test]
+fn transfer_refuses_unpinned_requests_corruption_and_backpressure() {
+    let data = b"abcdefghijklmnop";
+    let (pin, header, hashes) = mapping(data, 4);
+    let sha = hex::encode(pin.sha256);
+    let (observer, mut rx) = PieceObserver::new(pin, &header, 4, hashes).unwrap();
+    assert!(observer.download(KEY, None, Some(&sha)).is_none());
+    assert!(observer.download(KEY, Some(15), Some(&sha)).is_none());
+    assert!(observer.download(KEY, Some(16), None).is_none());
+    assert!(observer
+        .download(KEY, Some(16), Some(&"0".repeat(64)))
+        .is_none());
+    assert!(observer
+        .download("other/layer.tar", Some(16), Some(&sha))
+        .is_none());
+    let mut transfer = observer.download(KEY, Some(16), Some(&sha)).unwrap();
+    assert!(observer.stream(KEY, Some(16)).is_none());
+    transfer.push(0, b"Xbcdefgh");
+    assert!(rx.try_recv().is_err());
+    drop(transfer);
+    let mut next = observer.stream(KEY, Some(16)).unwrap();
+    next.push(0, data);
+    assert_eq!(rx.len(), 2);
+    drop(rx);
+    drop(next);
+    assert!(observer.stream(KEY, Some(16)).is_none());
+}
+
+#[tokio::test]
+async fn leader_digest_failure_preserves_only_previously_verified_pieces() {
+    let tmp = TempDir::new().unwrap();
+    let data = b"abcdefgh";
+    let (state, mut observer) = observed(&tmp, data, 4).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let req = ReadThroughRequest {
+        url: format!("http://{}/obj", listener.local_addr().unwrap()),
+        expected_sha256: Some(hex::encode(Sha256::digest(data))),
+        expected_size: Some(data.len() as u64),
+    };
+    let (tx, rx) = watch::channel(InFlightState::Pending);
+    let task = tokio::spawn(run_read_through_leader(state.clone(), KEY.into(), req, tx));
+    let (mut socket, _) = get_request(&listener).await;
+    socket
+        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 8\r\n\r\nabcdXXXX")
+        .await
+        .unwrap();
+    task.await.unwrap();
+    assert!(matches!(*rx.borrow(), InFlightState::Failed(_)));
+    assert_eq!(&observer.try_recv().unwrap().bytes[..], b"abcd");
+    assert!(observer.try_recv().is_err());
+    assert!(state.open_local_blob(KEY).await.is_none());
+    assert!(!std::fs::read_dir(tmp.path().join("cache"))
+        .unwrap()
+        .flatten()
+        .any(|f| f.path().extension().is_some_and(|ext| ext == "part")));
+}
+
+#[test]
+#[ignore = "manual copy and hashing cost on a single thread"]
+fn measure_piece_handoff() {
+    fn cpu_ns() -> Option<u64> {
+        std::fs::read_to_string("/proc/thread-self/schedstat")
+            .ok()?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    }
+    let payload = vec![17; 32 << 20];
+    let (pin, header, hashes) = mapping(&payload, 4 << 20);
+    let (observer, mut rx) = PieceObserver::new(pin, &header, 4 << 20, hashes).unwrap();
+    for _ in 0..5 {
+        for enabled in [false, true] {
+            let mut transfer =
+                enabled.then(|| observer.stream(KEY, Some(payload.len() as u64)).unwrap());
+            let mut sha = Sha256::new();
+            let start_cpu = cpu_ns();
+            let start = Instant::now();
+            let mut count = 0;
+            for (i, buf) in payload.chunks(65536).enumerate() {
+                sha.update(buf);
+                if let Some(t) = &mut transfer {
+                    t.push((i * 65536) as u64, buf);
+                    if let Ok(piece) = rx.try_recv() {
+                        count += piece.bytes.len();
+                    }
+                }
+            }
+            std::hint::black_box(sha.finalize());
+            let elapsed = start.elapsed();
+            let cpu = start_cpu
+                .zip(cpu_ns())
+                .map(|(before, after)| Duration::from_nanos(after - before));
+            assert_eq!(count, if enabled { payload.len() } else { 0 });
+            println!("enabled={enabled} elapsed={elapsed:?} cpu={cpu:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn job_cannot_install_a_mapping_for_another_object() {
+    let tmp = TempDir::new().unwrap();
+    let (state, mut observer) = observed(&tmp, b"abcdefgh", 4).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let data = b"abcdXXXX";
+    let (pin, header, hashes) = mapping(data, 4);
+    let req: ReadThroughRequest = serde_json::from_value(serde_json::json!({
+        "url":format!("http://{}/obj",listener.local_addr().unwrap()),
+        "expected_sha256":hex::encode(pin.sha256),"expected_size":data.len(),
+        "observer":{"header":header,"block_id":pin.block_id,"hashes":hashes}
+    }))
+    .unwrap();
+    let (tx, rx) = watch::channel(InFlightState::Pending);
+    let task = tokio::spawn(run_read_through_leader(state, KEY.into(), req, tx));
+    let (mut socket, _) = get_request(&listener).await;
+    socket
+        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 8\r\n\r\nabcdXXXX")
+        .await
+        .unwrap();
+    task.await.unwrap();
+    assert!(matches!(*rx.borrow(), InFlightState::Ready(_)));
+    assert!(observer.try_recv().is_err());
+}

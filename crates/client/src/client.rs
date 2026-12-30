@@ -1704,6 +1704,8 @@ impl ArtifactClient {
             DEFAULT_R2_GET_MAX_ATTEMPTS,
             self.r2_get_initial_backoff,
             DEFAULT_R2_GET_MAX_BACKOFF,
+            #[cfg(any(test, feature = "piece-observer"))]
+            None,
         )
         .await?;
         Ok((dl.size_bytes, dl.sha256))
@@ -1913,6 +1915,7 @@ async fn stream_body_into_resume_file(
     file: &mut File,
     hasher: &mut Sha256,
     offset: &mut u64,
+    #[cfg(any(test, feature = "piece-observer"))] observer: &mut Option<crate::observer::Transfer>,
 ) -> Result<Option<String>, std::io::Error> {
     let mut stream = resp.bytes_stream();
     let mut stream_err = None;
@@ -1924,6 +1927,10 @@ async fn stream_body_into_resume_file(
                 }
                 file.write_all(&chunk).await?;
                 hasher.update(&chunk);
+                #[cfg(any(test, feature = "piece-observer"))]
+                if let Some(transfer) = observer {
+                    transfer.push(*offset, &chunk);
+                }
                 *offset = offset.saturating_add(chunk.len() as u64);
             }
             Err(err) => {
@@ -1989,6 +1996,7 @@ pub(crate) async fn download_r2_to_file_with_resume(
     max_retries: usize,
     initial_backoff: Duration,
     max_backoff: Duration,
+    #[cfg(any(test, feature = "piece-observer"))] mut observer: Option<crate::observer::Transfer>,
 ) -> Result<R2ResumeDownloadResult, ClientError> {
     let cap = max_backoff.max(initial_backoff);
     let mut backoff = initial_backoff;
@@ -2149,8 +2157,15 @@ pub(crate) async fn download_r2_to_file_with_resume(
             });
         }
 
-        let mut stream_err =
-            stream_body_into_resume_file(resp, &mut file, &mut hasher, &mut offset).await?;
+        let mut stream_err = stream_body_into_resume_file(
+            resp,
+            &mut file,
+            &mut hasher,
+            &mut offset,
+            #[cfg(any(test, feature = "piece-observer"))]
+            &mut observer,
+        )
+        .await?;
         if stream_err.is_none() {
             if let Some(total) = expected_total_len {
                 if offset < total {

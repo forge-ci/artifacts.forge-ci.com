@@ -8,7 +8,11 @@ license.workspace = true
 name = "forge-artifact"
 path = "src/main.rs"
 
+[features]
+piece-observer = ["dep:blake3"]
+
 [dependencies]
+blake3 = { version = "1.8", optional = true }
 axum.workspace = true
 bytes.workspace = true
 chrono.workspace = true
@@ -32,5 +36,6 @@ uuid.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
+blake3 = "1.8"
 forge-artifacts-server = { path = "../server" }
 tempfile.workspace = true

@@ -2671,3 +2671,7 @@ mod tests {
         assert_eq!(map.len(), 5);
     }
 }
+
+#[cfg(test)]
+#[path = "observer_tests.rs"]
+mod observer_tests;

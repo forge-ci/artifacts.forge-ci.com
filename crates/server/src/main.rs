@@ -35,6 +35,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         pending_timeout: Duration::from_secs(EnvKey::PendingTimeoutSecs.get_u64_or(900)),
         upload_stall_timeout: Duration::from_secs(EnvKey::UploadStallTimeoutSecs.get_u64_or(300)),
         reader_stall_timeout: Duration::from_secs(EnvKey::ReaderStallTimeoutSecs.get_u64_or(360)),
+        abandoned_upload_after: Duration::from_secs(EnvKey::AbandonedUploadSecs.get_u64_or(30)),
         lease_reservation_ttl: Duration::from_secs(EnvKey::LeaseReservationTtlSecs.get_u64_or(90)),
         presign_ttl_secs: EnvKey::PresignTtlSecs.get_u64_or(900),
         r2_commit_retries: EnvKey::R2CommitRetries.get_u64_or(3) as usize,

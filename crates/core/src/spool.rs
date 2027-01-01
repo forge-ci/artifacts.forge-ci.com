@@ -238,6 +238,8 @@ pub struct RegistryConfig {
     pub pending_timeout: Duration,
     pub upload_stall_timeout: Duration,
     pub reader_stall_timeout: Duration,
+    /// A relay upload with no new bytes for this long answers new readers with 410.
+    pub abandoned_upload_after: Duration,
     pub lease_reservation_ttl: Duration,
     pub presign_ttl_secs: u64,
     pub r2_commit_retries: usize,
@@ -280,6 +282,7 @@ impl Default for RegistryConfig {
             pending_timeout: Duration::from_secs(900),
             upload_stall_timeout: Duration::from_secs(300),
             reader_stall_timeout: Duration::from_secs(180),
+            abandoned_upload_after: Duration::from_secs(30),
             lease_reservation_ttl: Duration::from_secs(60),
             presign_ttl_secs: 900,
             r2_commit_retries: 3,
@@ -333,6 +336,8 @@ pub struct EntryState {
     pub r2_multipart_upload_id: Option<String>,
     /// Lease reservations acquired via `POST /lease` before `GET /stream` attaches.
     pub reservations: HashMap<String, Instant>,
+    /// Token subject that opened the current direct-to-R2 session.
+    pub uploader: Option<String>,
 }
 
 /// Stream-through R2 multipart upload tracker owned by an active `ChunkedWriter`.
@@ -905,6 +910,7 @@ impl ArtifactRegistry {
                 is_direct_r2: false,
                 r2_multipart_upload_id: None,
                 reservations: HashMap::new(),
+                uploader: None,
             }),
             chunked_writer: tokio::sync::Mutex::new(None),
             progress_tx,
@@ -1097,6 +1103,7 @@ impl ArtifactRegistry {
                 is_direct_r2: false,
                 r2_multipart_upload_id: None,
                 reservations: HashMap::new(),
+                uploader: None,
             }),
             chunked_writer: tokio::sync::Mutex::new(None),
             progress_tx,
@@ -2519,6 +2526,19 @@ impl ArtifactRegistry {
         raw_key: &str,
         req: DirectR2InitRequest,
     ) -> Result<DirectR2InitResponse, SpoolError> {
+        self.init_direct_r2_upload_as(raw_key, req, None).await
+    }
+
+    /// [`Self::init_direct_r2_upload`] for an authenticated uploader. The same uploader
+    /// announcing the same bytes again has given up on its earlier session (soldr run
+    /// 53125980816 lost the `upload_id` and got 409 until the session expired), so that
+    /// session is replaced instead of blocking the key.
+    pub async fn init_direct_r2_upload_as(
+        &self,
+        raw_key: &str,
+        req: DirectR2InitRequest,
+        uploader: Option<&str>,
+    ) -> Result<DirectR2InitResponse, SpoolError> {
         let key =
             validate_artifact_key(raw_key).map_err(|e| SpoolError::BadRequest(e.to_string()))?;
         if req.size_bytes > self.config.max_artifact_bytes {
@@ -2557,6 +2577,27 @@ impl ArtifactRegistry {
                 &key,
                 restart_uid,
                 "direct-to-R2 session restarted by its uploader",
+            )
+            .await;
+        }
+
+        let abandoned = match (uploader, norm_sha.as_deref()) {
+            (Some(uploader), Some(sha)) => self.entries.read().await.get(&key).and_then(|e| {
+                let st = e.state.lock().unwrap_or_else(|e| e.into_inner());
+                (matches!(st.phase, ArtifactPhase::Uploading)
+                    && st.is_direct_r2
+                    && st.uploader.as_deref() == Some(uploader)
+                    && st.expected_sha256.as_deref() == Some(sha)
+                    && st.expected_size == Some(req.size_bytes))
+                .then(|| st.upload_id.clone())
+            }),
+            _ => None,
+        };
+        if let Some(upload_id) = abandoned {
+            self.fail_live_direct_r2_session(
+                &key,
+                &upload_id,
+                "replaced by its uploader's re-init",
             )
             .await;
         }
@@ -2768,6 +2809,12 @@ impl ArtifactRegistry {
 
         self.metrics.uploads_started.fetch_add(1, Ordering::Relaxed);
         self.stats.uploads_started.fetch_add(1, Ordering::Relaxed);
+        if let Some(entry) = self.entries.read().await.get(&key) {
+            let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.upload_id == upload_id {
+                st.uploader = uploader.map(str::to_string);
+            }
+        }
 
         Ok(DirectR2InitResponse::DirectR2 {
             key,
@@ -2868,6 +2915,7 @@ impl ArtifactRegistry {
                 is_direct_r2: true,
                 r2_multipart_upload_id: Some(r2_upload_id),
                 reservations: HashMap::new(),
+                uploader: None,
             }),
             chunked_writer: tokio::sync::Mutex::new(None),
             progress_tx,
@@ -3224,6 +3272,7 @@ impl ArtifactRegistry {
                     is_direct_r2: false,
                     r2_multipart_upload_id: None,
                     reservations: HashMap::new(),
+                    uploader: None,
                 }),
                 chunked_writer: tokio::sync::Mutex::new(None),
                 progress_tx,
@@ -3243,6 +3292,22 @@ impl ArtifactRegistry {
         Err(SpoolError::NotFound(key))
     }
 
+    /// A new reader must not wait on a relay upload that stopped sending. The upload
+    /// itself is left alone, so a producer that was only slow can still finish.
+    fn reject_abandoned_relay(&self, key: &str, st: &EntryState) -> Result<(), SpoolError> {
+        let idle = st.last_activity.elapsed();
+        if matches!(st.phase, ArtifactPhase::Uploading)
+            && !st.is_direct_r2
+            && idle >= self.config.abandoned_upload_after
+        {
+            return Err(SpoolError::UploadFailed(format!(
+                "upload of {key} sent no bytes for {}s",
+                idle.as_secs()
+            )));
+        }
+        Ok(())
+    }
+
     /// Issue a lease reservation (`POST /v1/artifacts/{key}/lease`):
     /// - If `Ready`: returns `RedirectR2` with a fresh presigned R2 GET URL.
     /// - If `Pending | Uploading | Committing`: records a time-bounded reservation pinning the spool.
@@ -3252,6 +3317,7 @@ impl ArtifactRegistry {
     ) -> Result<crate::protocol::LeaseResponse, SpoolError> {
         let entry = self.lookup_or_hydrate(raw_key).await?;
         let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.reject_abandoned_relay(&entry.key, &st)?;
         match st.phase {
             ArtifactPhase::Ready => {
                 let size_bytes = st.final_size.unwrap_or(st.written_bytes);
@@ -3318,6 +3384,7 @@ impl ArtifactRegistry {
         let entry = self.lookup_or_hydrate(raw_key).await?;
         let outcome = {
             let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.reject_abandoned_relay(&entry.key, &st)?;
             // Consume explicit reservation if provided (even if entry transitioned to Ready while client was connecting!).
             let had_valid_reservation = match lease_id {
                 Some(lid) => {

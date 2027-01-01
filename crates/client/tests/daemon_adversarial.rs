@@ -4955,3 +4955,57 @@ async fn daemon_26_handoff_reports_failure_when_upload_never_commits() {
         Err(ClientError::HandoffNotCommitted { .. })
     ));
 }
+
+/// soldr run 53125980816: a 409 means another upload holds the key. Eight attempts
+/// with backoff only delay the producer's fallback.
+#[tokio::test]
+async fn daemon_14_a_conflicting_key_is_not_retried_eight_times() {
+    let tmp = TempDir::new().unwrap();
+    let inits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = inits.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let router = Router::new().fallback(move |uri: axum::http::Uri| {
+        let seen = seen.clone();
+        async move {
+            if uri.path().starts_with("/v1/direct-r2/init/") {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            StatusCode::CONFLICT
+        }
+    });
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let mut config = DaemonConfig::new(&url, "up-secret", tmp.path().join("spool"));
+    config.initial_retry_backoff = Duration::from_millis(5);
+    config.direct_r2_min_bytes = 1;
+    let daemon = DaemonState::new(config).await.unwrap();
+    let src = tmp.path().join("payload.bin");
+    std::fs::write(&src, vec![7u8; 4096]).unwrap();
+    daemon
+        .accept_handoff(forge_artifact::HandoffRequest {
+            key: "soldr/1/1/taken.bin".into(),
+            src_path: src,
+            ttl_secs: Some(600),
+            content_type: None,
+            move_source: true,
+            priority: UploadPriority::Normal,
+        })
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !daemon
+        .jobs
+        .read()
+        .await
+        .values()
+        .any(|j| j.status == JobStatus::Failed)
+    {
+        assert!(Instant::now() < deadline, "the job never gave up");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(inits.load(std::sync::atomic::Ordering::SeqCst), 2);
+}

@@ -935,7 +935,14 @@ impl WorkerCtx {
                 {
                     return Ok(UploadMode::RelayChunked);
                 }
-                Err((err.is_retryable(), err.message().to_string()))
+                // 409: another upload holds the key. One more attempt covers a commit
+                // that is just finishing; more only delays the producer's fallback.
+                let conflict_repeated =
+                    err.status() == Some(StatusCode::CONFLICT.as_u16()) && rec.attempts >= 2;
+                Err((
+                    err.is_retryable() && !conflict_repeated,
+                    err.message().to_string(),
+                ))
             }
         }
     }

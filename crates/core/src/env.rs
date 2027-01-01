@@ -5,6 +5,7 @@ use std::path::PathBuf;
 /// server and `forge-artifact` client/daemon. Mirrors `docs/env.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EnvKey {
+    AbandonedUploadSecs,
     ArtifactsAdminToken,
     ArtifactsAdminTokens,
     ArtifactsDownloadToken,
@@ -76,6 +77,7 @@ pub enum EnvKey {
 
 impl EnvKey {
     pub const ALL: &'static [Self] = &[
+        Self::AbandonedUploadSecs,
         Self::ArtifactsAdminToken,
         Self::ArtifactsAdminTokens,
         Self::ArtifactsDownloadToken,
@@ -147,6 +149,7 @@ impl EnvKey {
 
     pub const fn name(self) -> &'static str {
         match self {
+            Self::AbandonedUploadSecs => "ABANDONED_UPLOAD_SECS",
             Self::ArtifactsAdminToken => "ARTIFACTS_ADMIN_TOKEN",
             Self::ArtifactsAdminTokens => "ARTIFACTS_ADMIN_TOKENS",
             Self::ArtifactsDownloadToken => "ARTIFACTS_DOWNLOAD_TOKEN",

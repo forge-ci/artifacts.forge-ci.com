@@ -1128,9 +1128,10 @@ async fn handle_direct_r2_init(
     headers: HeaderMap,
     Json(mut req): Json<DirectR2InitRequest>,
 ) -> Response {
-    if let Err(resp) = require_key_access(&state.auth, &headers, Role::Upload, &raw_key) {
-        return resp;
-    }
+    let principal = match require_key_access(&state.auth, &headers, Role::Upload, &raw_key) {
+        Ok(principal) => principal,
+        Err(resp) => return resp,
+    };
     let ttl_hdr = match parse_optional_u64_header(&headers, "x-artifact-ttl-secs") {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -1138,7 +1139,11 @@ async fn handle_direct_r2_init(
     if req.ttl_secs.is_none() {
         req.ttl_secs = ttl_hdr;
     }
-    match state.registry.init_direct_r2_upload(&raw_key, req).await {
+    match state
+        .registry
+        .init_direct_r2_upload_as(&raw_key, req, Some(&principal.subject))
+        .await
+    {
         Ok(resp) => Json(resp).into_response(),
         Err(e) => spool_err_to_response(e),
     }
@@ -1153,13 +1158,19 @@ async fn handle_direct_r2_complete(
     if let Err(resp) = require_key_access(&state.auth, &headers, Role::Upload, &raw_key) {
         return resp;
     }
-    match state
-        .registry
-        .complete_direct_r2_upload(&raw_key, req)
-        .await
-    {
-        Ok(resp) => Json(resp).into_response(),
-        Err(e) => spool_err_to_response(e),
+    // Detached: a client that hangs up drops this handler, and a dropped commit would
+    // leave the key in `Committing` forever (409 for uploaders and readers alike).
+    let registry = state.registry.clone();
+    let commit =
+        tokio::spawn(async move { registry.complete_direct_r2_upload(&raw_key, req).await });
+    match commit.await {
+        Ok(Ok(resp)) => Json(resp).into_response(),
+        Ok(Err(e)) => spool_err_to_response(e),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "commit_failed",
+            format!("commit task failed: {e}"),
+        ),
     }
 }
 

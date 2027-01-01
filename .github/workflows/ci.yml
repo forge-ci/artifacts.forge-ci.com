@@ -30,9 +30,11 @@ jobs:
           fetch-depth: 0
       - name: Verify client-optional lint attestation
         id: verify
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           git init "$RUNNER_TEMP/ci-lint"
-          git -C "$RUNNER_TEMP/ci-lint" fetch --depth 1 https://github.com/forge-ci/ci.yml.git f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
+          git -C "$RUNNER_TEMP/ci-lint" fetch --depth 1 https://github.com/forge-ci/ci.yml.git 0be03ae22910d4dbcae02a4211e305dc239fb508
           git -C "$RUNNER_TEMP/ci-lint" checkout --detach FETCH_HEAD
           PYTHONPATH="$RUNNER_TEMP/ci-lint" python3 -m ci_lint local-gate verify --repo . --trust --github-output
       - name: Emit typed CI plan

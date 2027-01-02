@@ -7,7 +7,7 @@
 FROM rust:1-bookworm AS builder
 WORKDIR /src
 
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates crates
 
 # Run the adversarial test suite before producing the release binaries.
